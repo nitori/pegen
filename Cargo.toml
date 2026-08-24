@@ -1,0 +1,14 @@
+[package]
+name = "pegen"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+
+[lib]
+name = "pegen"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pegen"
+path = "src/main.rs"

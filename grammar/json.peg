@@ -1,0 +1,29 @@
+# JSON (RFC 8259).
+#
+# A small, complete, recursive grammar with no layout rules — a useful counterweight to
+# `python.gram`, which exercises almost every corner of the notation at once.
+#
+# Note that `'{'` and `'}'` are string literals here, not action delimiters: the lexer
+# tokenises them as strings, and action brace-matching counts operator tokens only.
+
+start[Value]: a=value ENDMARKER { a }
+
+value[Value]:
+    | object
+    | array
+    | a=STRING { Str(value: a.value) }
+    | a=NUMBER { Num(value: a.value) }
+    | 'true' { Bool(value: true) }
+    | 'false' { Bool(value: false) }
+    | 'null' { Null() }
+
+object[Value]:
+    | '{' '}' { Object(members: []) }
+    | '{' a=','.member+ '}' { Object(members: a) }
+
+member[Member]:
+    | k=STRING ':' v=value { Member(key: k.value, value: v) }
+
+array[Value]:
+    | '[' ']' { Array(items: []) }
+    | '[' a=','.value+ ']' { Array(items: a) }

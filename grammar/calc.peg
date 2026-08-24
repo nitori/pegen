@@ -1,0 +1,31 @@
+# A four-function calculator — the milestone 2 target.
+#
+# Note that this builds an AST rather than computing a value. Part 6 of the blog series
+# uses `{ expr + term }` and evaluates during the parse, but the action DSL (PLAN.md §4)
+# is deliberately a *construction* language with no arithmetic: producing a tree is the
+# case that actually matters, and demanding arithmetic from a toy grammar would grow the
+# DSL for no reason.
+#
+# `expr` and `term` are left-recursive on purpose. Milestone 5 turns that on; until then
+# this file exists to be parsed and desugared, not run.
+
+start[expr]: a=expr ENDMARKER { a }
+
+expr[expr]:
+    | a=expr '+' b=term { BinOp(left: a, op: Add, right: b) }
+    | a=expr '-' b=term { BinOp(left: a, op: Sub, right: b) }
+    | term
+
+term[expr]:
+    | a=term '*' b=factor { BinOp(left: a, op: Mul, right: b) }
+    | a=term '/' b=factor { BinOp(left: a, op: Div, right: b) }
+    | factor
+
+factor[expr]:
+    | '-' a=factor { UnaryOp(op: Neg, operand: a) }
+    | atom
+
+atom[expr]:
+    | a=NUMBER { Num(value: a.value) }
+    | a=NAME { Name(id: a.text) }
+    | '(' a=expr ')' { a }

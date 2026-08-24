@@ -1,0 +1,566 @@
+# pegen — a language-agnostic PEG parser generator
+
+**Status:** milestone 1 complete — grammar-file front end, desugarer and flat IR, with
+37 tests. Milestone 2 (Rust backend) is next.
+
+**Goal.** A generator written in Rust that reads one grammar file and emits a working
+parser — tokenizer, parser, and AST types — for any of several target languages.
+The parsing method is the one from Guido van Rossum's PEG series (summarised in
+`var/`): recursive descent, unlimited backtracking, memoisation, seed-and-grow left
+recursion. The grammar notation follows PEP 617 / `Grammar/python.gram`.
+
+**Non-goal.** Being a general-purpose PEG library for Rust. The output is the product;
+the Rust code is the compiler.
+
+---
+
+## 1. Evidence base
+
+Design decisions below are grounded in measurements of the real
+[`Grammar/python.gram`](https://github.com/python/cpython/blob/main/Grammar/python.gram)
+(1661 lines, fetched 2026-08-24), not on the toy grammar from the blog series.
+
+| Measure | Value |
+|---|---|
+| Rules | 277 |
+| …of which `invalid_*` (error-recovery only) | 70 (25%) |
+| …of which explicitly `(memo)` | **18 (6.5%)** |
+| Actions `{ … }` | ~257 |
+| Distinct `_PyPegen_*` runtime helpers | 59 |
+| `~` (cut) uses | 9 |
+| `&&` (eager) uses | 9 |
+| Distinct token types referenced | ~14 |
+| Left-recursive rules | 10 |
+
+And of the *generated* [`Parser/parser.c`](https://github.com/python/cpython/blob/main/Parser/parser.c)
+(39,628 lines from 1,661 lines of grammar — a **24× expansion**):
+
+| Measure | Value |
+|---|---|
+| Rule functions emitted | 459 |
+| …declared in the grammar | 277 |
+| …**synthetic** (desugared) | **180 (39%)** |
+| — `_loop0_N` (`e*`) | 44 |
+| — `_loop1_N` (`e+`) | 23 |
+| — `_gather_N` (`s.e+`) | 26 |
+| — `_tmp_N` (groups, lookahead bodies) | 87 |
+
+Action breakdown (~257 total):
+
+| Kind | Count | Example |
+|---|---|---|
+| AST node construction | ~98 | `_PyAST_BinOp(a, Add, b, EXTRA)` |
+| Runtime helper call | ~57 | `_PyPegen_singleton_seq(p, a)` |
+| Pass-through (`{ a }`) | 45 | `a` |
+| Mixed helper + AST | ~20 | `_PyAST_Global(CHECK(…, _PyPegen_map_names_to_ids(p, a)), EXTRA)` |
+| Version gate | 20 | `CHECK_VERSION(stmt_ty, 6, "…", …)` |
+| Error reporting | ~13 | `RAISE_SYNTAX_ERROR_ON_NEXT_TOKEN("…")` |
+
+**The finding that drives the whole design:** of ~150 helper call sites, roughly 90 are
+generic collection plumbing — `singleton_seq` (17), `seq_insert_in_front` (9),
+`seq_append_to_end` (5), `seq_flatten`, `join_sequences`, `map_names_to_ids` (4), and the
+`get_keys`/`get_values`/`get_exprs`/`get_patterns`/`get_cmpops` family (~12), plus pair
+constructors like `cmpop_expr_pair` (10), `name_default_pair` (8), `star_etc` (7),
+`key_value_pair`, `slash_with_default` (4). Every one of these is list construction,
+concatenation, field projection over a list, or a tuple type.
+
+The remaining ~60 are genuinely Python-specific: `set_expr_context` (10),
+`make_arguments` (10), `augoperator` (13), and the f-string / numeric-literal /
+diagnostic families.
+
+**Therefore: the action language needs to cover construction + list ops + projection
+natively, and everything else through a declared escape hatch.** Roughly 85% declarative
+is achievable; 100% is not, and designing as if it were is the main trap.
+
+---
+
+## 2. Pipeline
+
+```
+grammar.peg ─┬─► [tokens section]  ─► token DFA + mode table ─┐
+             ├─► [ast section]     ─► node type declarations ─┤
+             └─► [rules section]   ─► rule IR ────────────────┤
+                                                              ▼
+                                                    typecheck + analysis
+                                    (left-recursion detection, memo hints,
+                                     action ⊢ AST checking, extern collection)
+                                                              │
+                                                              ▼
+                                                         backend IR
+                                                              │
+                              ┌───────────────┬───────────────┼───────────────┐
+                              ▼               ▼               ▼               ▼
+                            Rust            Python           C              …
+                        parser + AST    parser + AST    parser + AST
+                              +               +               +
+                          runtime lib     runtime lib     runtime lib   (hand-written,
+                                                                         one per target)
+```
+
+Two artifacts per target language:
+
+1. **Generated code** — one parser method per rule, AST type definitions. Fat, ugly,
+   readable, debuggable. Exactly the shape of the blog series' output.
+2. **A hand-written runtime library** — `Tokenizer` (mark/reset/peek), the memo cache,
+   and the `lookahead()`/`loop()`/`separated()` helpers. Small and written once per
+   target. This is unavoidable, so keep it *thin* and put all the complexity in
+   generated code.
+
+---
+
+## 3. Tokenizer
+
+The mistake to avoid is a growing catalog of `@`-flags for tokenizer behaviours, where
+every flag must be implemented by every target runtime — that is O(behaviours × targets)
+of hand-written code.
+
+Split the problem in two:
+
+### Axis A — the token grammar (fully declarative, zero per-target work)
+
+What counts as an identifier, a number, an operator. This is regular; declare it in the
+grammar and compile it to a table the runtime interprets. **There is no built-in token
+catalog** — no privileged `NUMBER`. This dissolves the `1.` vs `.1` problem: it is a
+regex question, not a generator question, and a grammar wanting three numeric token
+types simply declares three.
+
+```
+tokens {
+    INT      = /[0-9](_?[0-9])*/
+    FLOAT    = /[0-9]*\.[0-9]+([eE][+-]?[0-9]+)?/   # allows .1
+    IMAGINARY= /{FLOAT}[jJ]/
+    NAME     = /[A-Za-z_][A-Za-z0-9_]*/
+    skip     = /[ \t]+/ | /#[^\n]*/
+}
+```
+
+Keywords need first-class support, because they are a token/grammar *interaction*, not a
+regex: a keyword is a `NAME` that is reserved, and a **soft keyword** is a `NAME` matched
+contextually. `python.gram` marks the distinction by quote style — `'if'` hard,
+`"type"` soft — and it is painful to retrofit, so build it in from the start.
+
+### Axis B — structural modes (small closed set, implemented per target)
+
+These are stateful algorithms, not regexes. There are only three, and they are the only
+things a new target must implement by hand:
+
+| Mode | Emits | Covers |
+|---|---|---|
+| `layout` | `INDENT`, `DEDENT`, `NEWLINE` | Python, Haskell, YAML-ish |
+| `brackets` | suppresses `NEWLINE` inside `()[]{}`| almost every language |
+| `modes` | a lexer mode stack | f-strings, heredocs, template literals, regex literals, Ruby/Scala interpolation |
+
+The third is the important unification: **f-strings are not a special feature, they are
+an instance of a lexer mode stack.** CPython's `FSTRING_START` / `FSTRING_MIDDLE` /
+`FSTRING_END` tokens *are* the mode stack made visible in the token protocol. One
+mechanism buys interpolation for every language that has it.
+
+Layout should be parameterised rather than hardcoded to Python — at minimum whether a
+block opener is required (`:` in Python) or inferred (YAML), and the tab policy.
+
+---
+
+## 4. The action language
+
+A small **total expression language**. Not general purpose. Deliberately not
+Turing-complete: no loops, no recursion, no statements.
+
+```
+# construction — named fields, no positional guessing
+if_stmt[stmt]:
+    | 'if' c=expression ':' t=block e=[else_block] { If(test: c, body: t, orelse: e) }
+
+# pass-through is the default when an alternative has one named item;
+# `{ a }` never needs to be written
+
+# list operations
+statements[stmt*]:
+    | a=statement+           { flatten(a) }
+    | a=statement b=statements { [a] ++ b }
+
+# projection over a list of pairs — replaces the whole get_keys/get_values family
+kvpairs[pair*]: a=','.kvpair+ { a }
+dict[expr]:     '{' a=[kvpairs] '}' { Dict(keys: a.[key], values: a.[value]) }
+
+# optional defaulting
+lambda[expr]: 'lambda' a=[params] ':' b=expression { Lambda(args: a ?? Params(), body: b) }
+```
+
+Provided natively:
+
+- node construction with **named fields** (positional args are how `python.gram` actions
+  become unreadable)
+- list literal `[a]`, concat `++`, cons `::`, `flatten`
+- field projection over lists `a.[field]`
+- optional defaulting `??`
+- token access `t.text`, `t.value`
+- **source spans are implicit** — the `EXTRA` macro appears in 129 of 257 actions and is
+  pure noise. The generator attaches spans automatically from the alternative's first and
+  last consumed token. Never written by hand.
+
+### Externs — the escape hatch
+
+The ~15% that is irreducibly host-specific gets a *declared, typed* extern:
+
+```
+extern set_expr_context(e: expr, ctx: expr_context) -> expr
+extern make_arguments(slash: slash_etc?, plain: param*, star: star_etc?) -> arguments
+```
+
+A grammar using externs is **still target-independent** — you additionally ship one small
+support file per target. The generator emits the signatures so a missing implementation
+is a compile error in the target language, not a silent bug.
+
+**Track extern count as a quality metric.** A grammar needing 40 externs has failed;
+one needing 5 has not.
+
+#### The hard case, stated honestly
+
+`set_expr_context` (10 uses) is the counter-example that kills any "actions are pure
+constructors" design. Parsing `a, b = c` requires walking an **already-built** `Tuple`/
+`Name` subtree and rewriting its context from Load to Store — the information arrives
+after the subtree exists. No constructor DSL expresses this.
+
+Two ways out, and the grammar author should be able to choose:
+
+1. **Extern** — a `map_context(tree, ctx)` tree rewrite. Cheap to write, ~10 lines per
+   target, but it is real per-target logic.
+2. **Duplicate the rules** — write separate `star_target` rules so targets are parsed as
+   targets from the start. Fully declarative, costs grammar size and parse time.
+
+`python.gram` does **both**, which is the honest signal that neither is strictly better.
+
+---
+
+## 5. AST definitions
+
+**Declare them; do not infer them.** Inference from actions is superficially attractive
+and wrong: a typo in a node name silently invents a node type, field cardinality
+(single / list / optional) is not recoverable from constructor calls alone, and the AST
+is a public contract for downstream consumers that deserves to be written down.
+
+Steal the shape of [ASDL](https://github.com/python/cpython/blob/main/Parser/Python.asdl),
+which already has exactly the right vocabulary — sum types, named variants, `*` sequence,
+`?` optional:
+
+```
+ast {
+    stmt = If(expr test, stmt* body, stmt* orelse)
+         | While(expr test, stmt* body)
+         | Return(expr? value)
+
+    expr = BinOp(expr left, operator op, expr right)
+         | Name(identifier id, expr_context ctx)
+
+    operator = Add | Sub | Mult | Div
+}
+```
+
+The generator then **checks every action against this declaration** — wrong arity, wrong
+field name, wrong cardinality, unknown node all become generator errors. That is the real
+win, and it is only available because the AST was declared rather than inferred.
+
+Offer `--scaffold-ast` as a *convenience*: infer a first draft from the actions, print it,
+let the author edit and commit it. Captures the ergonomic benefit without the semantic
+cost.
+
+**Reserved-word escaping is a real, non-obvious requirement.** `Python.asdl` already
+carries the comment *"use 'orelse' because else is a keyword in target languages"* — a
+language-agnostic concern present in CPython's own AST. Every generated field, variant,
+and rule name must be checked against a per-target reserved-word list and escaped
+(`r#else` in Rust, `else_` in Python, …) rather than silently emitting broken code.
+
+---
+
+## 6. What the blog series does not tell you
+
+Three things visible in `python.gram` but absent from the series, each of which is
+expensive to retrofit:
+
+### 6.1 Memoise selectively, not universally
+
+The series says memoise every rule. **CPython memoises 18 of 277.** Full packrat costs a
+lot of memory and is frequently *slower* than plain backtracking, because most rules are
+cheap and never re-entered at the same position.
+
+Design: `(memo)` is opt-in per rule. Left-recursive rules get `memo_left_rec`
+automatically (they require it). Ship a `--profile` mode that counts re-entries per rule
+per position over a corpus and *suggests* where to add `(memo)`.
+
+### 6.2 Error recovery is a first-class feature, not a postscript
+
+70 of 277 rules — a quarter of the grammar — exist only to produce good error messages,
+via a **two-pass strategy**: parse normally; if it fails, re-parse with `invalid_*` rules
+enabled to find a specific diagnosis; if the second pass also produces only a generic
+error, report the *first* pass's location (so bad `invalid_` rules cannot make messages
+worse).
+
+This needs designing in from the start, because it touches the engine (two-pass driver,
+rule gating), the action DSL (a portable diagnostic vocabulary replacing
+`RAISE_SYNTAX_ERROR_KNOWN_RANGE` and friends), and every target runtime.
+
+### 6.3 Left recursion has limits
+
+The seed-and-grow algorithm from Part 5 handles **direct** left recursion. Indirect and
+mutual left recursion need the full Warth et al. treatment and interact subtly with
+memoisation. Decide the supported scope explicitly and **detect and reject** what is out
+of scope with a clear message, rather than emitting a parser that stack-overflows at
+runtime.
+
+---
+
+## 7. Differential testing
+
+Part 9 of the series is clear that what made the CPython grammar work was the
+bulk-test-against-real-code loop. The multi-target analogue is stronger and should exist
+early:
+
+> One grammar → N generated parsers → run all N over the same corpus → assert the
+> serialised ASTs are **identical**.
+
+Any divergence is a backend bug, and it is found automatically. This is the single
+highest-value piece of infrastructure in the project and it is cheap once AST
+serialisation exists. Build it before the third backend, not after.
+
+---
+
+## 8. Backend architecture
+
+**Decided:** a fixed, in-tree set of target languages. Adding one means implementing a
+trait and registering it — no template engine, no plugin loading, no dynamic discovery.
+Plugins are a possible future; they are overkill now.
+
+The way to make that extension *cheap* is not to make the trait rich. It is to push work
+down into shared code so the trait stays thin:
+
+| Layer | Shared? | Contains |
+|---|---|---|
+| Front end | shared | grammar parsing, IR, left-recursion detection, memo decisions, action↔AST checking |
+| Lowering | shared | rule IR → parser-domain IR (alternatives, binds, guards, spans) |
+| **Backend trait** | **per target** | rendering that IR as surface syntax; AST type declarations; reserved-word escaping |
+| Runtime library | per target | `Tokenizer` (mark/reset/peek), memo cache, `lookahead()`/`loop()`/`separated()` |
+
+### Keep the IR parser-domain, not general-purpose
+
+The naive trait exposes `emit_if`, `emit_let`, `emit_return` — general control flow. That
+fails, because the target languages disagree about exactly the construct the generated
+parser leans on hardest: *try a parse, bind the result, branch on failure.*
+
+- Python: `if (a := self.expr()):` — the walrus ladder from the blog series
+- Rust: `if let Some(a) = self.expr()` — no walrus, and `Option`, not truthiness
+- C: call, assign, `if (a == NULL) goto error;` — plus arena allocation
+
+If the IR is general control flow, every backend re-derives that pattern and they drift.
+So model the *parser-domain* operation instead — "match this sequence of items, binding
+each, falling through to the next alternative on failure" — as a single IR node, and let
+each backend render the whole shape once. Backend authors write that pattern one time,
+not once per rule.
+
+That puts the trait at roughly 15–25 methods: the alternative shape, the item matchers,
+the action-DSL expression forms (§4), AST type declarations (§5), and name escaping.
+
+### Do not design the trait until the second backend exists
+
+You cannot design a good N-target interface from one target. Write the Rust backend
+**concretely and directly** — no trait, no abstraction — through milestones 2–5. Extract
+the trait when adding the second backend, where the real axes of variation become
+visible. This is the single biggest simplification available to the initial attempt, and
+it costs nothing: the extraction is mechanical once two concrete emitters exist.
+
+### Choose the second backend for maximum contrast
+
+Since the trait's shape is determined by whichever two languages come first, pick the
+second to be as *unlike* Rust as possible rather than as similar as possible. Three axes
+matter, and they are the ones that break naive abstractions:
+
+| Axis | Rust | Python | C |
+|---|---|---|---|
+| Memory | ownership, `Box` | GC | manual / arena |
+| Failure | `Option` / `Result` | truthiness, exceptions | `NULL` + explicit propagation |
+| Types | static, explicit | dynamic | static, manual |
+
+Rust + Python covers memory and failure. **C is the real test** — arena allocation and
+NULL propagation are what `python.gram`'s actions are shaped around, and CPython's pegen
+proves a C backend is achievable. A generator that emits Rust, Python and C will emit
+Java, Go, TypeScript and C# almost for free; one that emits three GC'd dynamic languages
+will need reworking the first time someone asks for C.
+
+### Make one backend the oracle
+
+With a fixed backend set, the differential harness (§7) gets sharper: designate one
+backend — Rust, since the generator is Rust and it is the easiest to debug in-process —
+as the **reference implementation**. Every other backend is diffed against it over the
+corpus. Divergence is then not just "a bug somewhere" but "a bug in *that* backend."
+
+### Budget for the runtime
+
+Adding a language is codegen **plus** a hand-written runtime, and the runtime is the part
+that cannot be generated. Keeping it thin is therefore what actually makes targets cheap
+to add. Target a few hundred lines: tokenizer buffer with `mark`/`reset`/`peek`, the memo
+cache, and the three helpers. Anything more that starts accumulating there is a sign it
+belongs in generated code instead.
+
+---
+
+## 9. Milestones 1–2: concrete design
+
+All decided. This section is the spec for the first two milestones.
+
+### 9.1 The generated rule skeleton
+
+Every rule function in `parser.c` has the same shape. Stripped of C-specific noise
+(`goto done`, `p->level--`, manual `realloc`, arena handling), it is:
+
+```
+guard recursion depth
+guard hard-error flag
+[if memoised -> return cached]
+mark = p.mark
+capture start position                  # for spans
+for each alternative:
+    if (item1 && item2 && ...):         # bind each item as it matches
+        capture end position
+        _res = <action>
+        return _res
+    p.mark = mark                       # reset, try next alternative
+return NO_MATCH
+```
+
+That skeleton is language-independent and is what the backend renders. Everything the
+C output adds on top of it is target-specific.
+
+### 9.2 Desugaring belongs to the front end — settled by evidence
+
+`parser.c` emits **459 rule functions from 279 declared rules**; 180 are synthetic. The
+backend never sees `(a | b)*` or `','.item+` — only a flat rule named `_loop0_7`.
+
+**Therefore the IR handed to any backend is flat: rules → alternatives → items.** The
+desugarer is a substantial, shared front-end pass, not an afterthought, and it runs
+before codegen ever sees the grammar:
+
+| Surface | Desugars to |
+|---|---|
+| `( a b )` | `_tmp_N` rule |
+| `( a )` | *nothing* — collapses to `a` |
+| `[ a b ]` | `_tmp_N` rule, optional at the use site |
+| `[ a ]` / `a?` | *nothing* — an optional item, no rule |
+| `e*` | `_loop0_N` rule |
+| `e+` | `_loop1_N` rule |
+| `s.e+` | `_loop0_M: s e` **and** `_gather_N: e _loop0_M` |
+
+Two behaviours are not obvious from reading the grammar and were recovered by diffing
+generated output against `parser.c`:
+
+- **Synthetic rules are deduplicated.** `python.gram` writes `[',']` fifteen times; all
+  fifteen share one rule. Without this, desugaring `python.gram` produces 409 synthetic
+  rules instead of 180.
+- **Single-item groups and optionals produce no rule at all.** `[',']` is just an
+  optional token.
+
+With both implemented, the synthetic counts match CPython **exactly** for `_loop0` (44),
+`_loop1` (23) and `_gather` (26). `_tmp` comes out at 92 against CPython's 87; the five
+extra are alpha-equivalent pairs differing only in binding names and action text, which
+cannot be proven equivalent while actions are opaque (see §9.4). Under-merging costs a
+rule function; over-merging would miscompile, so the conservative direction is correct.
+
+Naming the synthetic rules after CPython's scheme is worth doing: it makes generated
+output diffable against `parser.c` when debugging.
+
+### 9.3 Three structural facts to build in from the start
+
+- **Left-recursive rules emit two functions** — `X_rule` (the seed-and-grow loop from
+  Part 5) and `X_raw` (the undecorated body). The blog's decorator, made concrete. Only
+  10 of 277 rules need it.
+- **The memo cache is keyed by a rule-id enum**, not a function pointer. The generator
+  therefore assigns every rule (synthetic included) a stable numeric id.
+- **Cut (`~`) is a local flag.** Set `cut = true` when the marker is passed; after an
+  alternative fails, if `cut` is set, stop trying further alternatives and fail the rule.
+  Far simpler than its reputation.
+
+### 9.4 Decisions
+
+**M1 parses the full PEP 617 surface; M2 implements a subset.**
+The grammar parser accepts everything `python.gram` uses — rule types, `~`, `&&`,
+`s.e+`, `(memo)`, lookaheads, all the repetition forms — and builds IR for all of it.
+Actions are captured as **opaque text** at M1 and are not interpreted. Constructs whose
+semantics are not yet implemented fail at *codegen* with "not yet implemented", never at
+parse time. Rationale: parsing surface syntax is cheap, and this avoids reopening the
+grammar parser, the IR and the desugarer at every subsequent milestone.
+
+**M2 ignores actions entirely and emits a generic parse tree.**
+Rules return `Node { rule, children }`, exactly as in blog Parts 2–3. Rule return types
+(`rule[type]`) are parsed and ignored. This keeps M2 strictly ahead of the action DSL
+(§4) and the AST declarations (§5), which arrive at M4 — and it sidesteps the trap that
+Part 6's calculator grammar is an *evaluator* (`{ expr + term }`), which the construction-
+only DSL deliberately cannot express.
+
+**Failure model: `Result<Option<T>, ParseError>`.**
+Two channels, because there are genuinely two kinds of failure and conflating them is a
+bug source:
+
+| | Meaning | Caller does |
+|---|---|---|
+| `Ok(None)` | this alternative did not match | backtrack, try the next |
+| `Err(e)` | hard error (syntax error raised, OOM, depth exceeded) | abort the whole parse |
+
+CPython needs `if (p->error_indicator) { return NULL; }` at the top of **every**
+alternative block — hundreds of hand-emitted checks — precisely because C cannot
+propagate the second channel automatically. In Rust, `?` does it for free and makes the
+omission unrepresentable.
+
+**Tracing is emitted from M2, behind a feature flag.**
+`#[cfg(feature = "trace")]`-gated `trace_enter` / `trace_ok` / `trace_fail` calls per
+alternative, mirroring CPython's `D(...)`. Zero cost when disabled. It is the
+prerequisite for the Part 4 visualisation and for debugging generated parsers at all,
+and retrofitting it means touching every codegen path a second time.
+
+### 9.5 Explicitly out of scope for M1–M2
+
+Deferred, with the milestone that owns them: the declarative tokeniser (M3 — M2 hand-writes
+a tokeniser for the toy grammar), the action DSL and AST declarations (M4), left recursion
+and memoisation (M5), the backend trait (M6 — the Rust backend stays concrete until a
+second backend exists, per §8), `~` / `&&` / `(memo)` semantics (parsed at M1, implemented
+later).
+
+---
+
+## 10. Milestones
+
+| # | Deliverable | Proves |
+|---|---|---|
+| 1 | ✅ Grammar-file parser (full PEP 617 surface) + desugarer + flat IR | the front end |
+| 2 | Rust backend — **concrete, no trait** — generic `Node` tree, actions ignored | end-to-end codegen |
+| 3 | Declarative tokeniser (Axis A) + Rust runtime | tokens are data |
+| 4 | Action DSL + AST declarations + checking | the core bet |
+| 5 | Left recursion (direct) + selective memo | series parity |
+| 6 | Second backend + **extract the trait** + differential harness | language-agnosticism |
+| 7 | Layout / brackets / mode-stack (Axis B) | Python-class languages |
+| 8 | Self-hosting: the grammar-file parser is generated by pegen | the Part 7 milestone |
+| 9 | Error-recovery pass (`invalid_*`, two-pass driver) | production quality |
+| 10 | Port `python.gram`, differential-test against CPython's own AST | the real target |
+
+Milestone 8 is worth taking seriously for the same reason Part 7 gives: it is the
+forcing function that proves the notation is expressive enough, and it makes the
+grammar-file parser stop being special.
+
+Milestone 10 is the honest acceptance test — `python.gram` is the most demanding PEG
+grammar in existence, and CPython's `ast` module gives a ground-truth AST to diff
+against.
+
+---
+
+## 11. Open questions
+
+- ~~**Backend interface**~~ — *decided, see §8:* fixed in-tree backends behind a thin
+  trait; no templates, no plugins. Remaining sub-question: **which languages ship first**,
+  which matters only for sequencing (see §8, "maximum contrast").
+- **Typed or untyped action DSL?** Typing catches action↔AST mismatches at generation
+  time (a big win, see §5) but requires the DSL to know target type systems well enough
+  to be honest about `identifier` vs `string` vs `constant`.
+- **Do externs get a portable default?** For a handful (`flatten`, projection) the answer
+  is clearly yes — they should be builtins. Where exactly is the line?
+- **Unicode in the tokeniser.** Identifier classes are `XID_Start`/`XID_Continue` in
+  Python but ASCII in C. Per-target Unicode tables are heavy; is a declared character
+  class vocabulary enough?
+- **Incremental / error-tolerant parsing** for editor use — worth designing for now, or
+  explicitly out of scope? (Tree-sitter's niche; probably out of scope, but say so.)
