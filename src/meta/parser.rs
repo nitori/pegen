@@ -14,6 +14,11 @@ use crate::meta::cst::*;
 use crate::meta::lexer;
 use crate::meta::token::{TokKind, Token};
 
+/// Rule flags the front end recognises. `error` marks a rule that exists only to
+/// diagnose bad input; it is a flag rather than a name convention so a grammar cannot
+/// opt into it by accident.
+pub const KNOWN_FLAGS: &[&str] = &["memo", "error"];
+
 pub fn parse(source: &str) -> Result<Grammar> {
     let tokens = lexer::lex(source)?;
     Parser { toks: tokens, pos: 0, source }.grammar()
@@ -188,11 +193,21 @@ impl<'a> Parser<'a> {
     }
 
     /// `flags: '(' ','.flag+ ')'`
+    ///
+    /// Names are checked: a typo'd flag would otherwise silently not apply.
     fn flags(&mut self) -> Result<Vec<String>> {
         self.expect_op("(")?;
         let mut out = Vec::new();
         loop {
-            out.push(self.expect(TokKind::Name)?.text);
+            let tok = self.expect(TokKind::Name)?;
+            if !KNOWN_FLAGS.contains(&tok.text.as_str()) {
+                return Err(Diagnostic::new(
+                    tok.span,
+                    format!("unknown rule flag `{}`", tok.text),
+                )
+                .note(format!("known flags: {}", KNOWN_FLAGS.join(", "))));
+            }
+            out.push(tok.text);
             if !self.eat_op(",") {
                 break;
             }

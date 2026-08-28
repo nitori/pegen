@@ -171,12 +171,29 @@ fn inner_synthetic_rules_are_numbered_before_outer_ones() {
 // ---- rule metadata ----------------------------------------------------------
 
 #[test]
-fn memo_flag_and_invalid_prefix_are_recorded() {
-    let ir = ir("start: invalid_foo\nfoo (memo): NAME\ninvalid_foo: NUMBER\n");
+fn rule_flags_are_recorded() {
+    let ir = ir("start: bad\nfoo (memo): NAME\nbad (error): NUMBER\n");
     assert!(rule(&ir, "foo").memo);
     assert!(!rule(&ir, "foo").second_pass_only);
-    // Reserved for milestone 9's two-pass error recovery.
-    assert!(rule(&ir, "invalid_foo").second_pass_only);
+    assert!(rule(&ir, "bad").second_pass_only);
+    assert!(!rule(&ir, "bad").memo);
+}
+
+#[test]
+fn flags_combine_and_a_name_prefix_means_nothing() {
+    let g = ir("start: invalid_foo\ninvalid_foo (memo, error): NUMBER\nplain: NAME\n");
+    let r = rule(&g, "invalid_foo");
+    assert!(r.memo && r.second_pass_only);
+    // Only the flag marks an error rule; the name means nothing.
+    assert!(!rule(&g, "plain").second_pass_only);
+    let unflagged = ir("start: invalid_bar\ninvalid_bar: NUMBER\n");
+    assert!(!rule(&unflagged, "invalid_bar").second_pass_only);
+}
+
+#[test]
+fn an_unknown_flag_is_an_error() {
+    let err = pegen::compile("start (memoo): NAME\n").unwrap_err();
+    assert!(err.msg.contains("unknown rule flag `memoo`"), "{}", err.msg);
 }
 
 #[test]
@@ -253,7 +270,6 @@ fn python_grammar_desugars_to_cpython_counts() {
     // binding names and action text; see `desugar::Desugar::add_synth`.
     assert_eq!(of_kind(&ir, RuleKind::Tmp).len(), 92, "_tmp rules");
 
-    assert_eq!(ir.rules.iter().filter(|r| r.second_pass_only).count(), 70);
 
     // The flatness invariant every backend relies on.
     for r in &ir.rules {

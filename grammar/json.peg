@@ -17,10 +17,8 @@ value[Value]:
     | 'false' { Bool(value: false) }
     | 'null' { Null() }
 
-# The closing delimiters are forced (`&&`). Once a `{` and at least one member have
-# matched, no other rule in the grammar can explain the input, so backtracking would
-# discard the position that matters and report a generic failure at the start of the
-# document. `&&` commits instead, and the error names what was expected.
+# Closing delimiters are forced (`&&`): once the members have matched, nothing else can
+# explain the input, so commit and report the missing `}` where it was due.
 object[Value]:
     | '{' '}' { Object(members: []) }
     | '{' a=','.member+ &&'}' { Object(members: a) }

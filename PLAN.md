@@ -2,7 +2,7 @@
 
 **Status:** milestones 1 and 2 complete — grammar-file front end, desugarer, flat IR, and
 a concrete Rust backend whose generated parsers are compiled and run by the test suite.
-55 tests, clean under `--features trace`. Milestone 3 (declarative tokeniser) is next.
+57 tests, clean under `--features trace`. Milestone 3 (declarative tokeniser) is next.
 
 **Goal.** A generator written in Rust that reads one grammar file and emits a working
 parser — tokenizer, parser, and AST types — for any of several target languages.
@@ -299,6 +299,11 @@ worse).
 This needs designing in from the start, because it touches the engine (two-pass driver,
 rule gating), the action DSL (a portable diagnostic vocabulary replacing
 `RAISE_SYNTAX_ERROR_KNOWN_RANGE` and friends), and every target runtime.
+
+pegen marks these rules with an explicit `(error)` flag rather than CPython's `invalid_*`
+name prefix, which a grammar can collide with by accident (`invalid_escape`) and which
+bakes one language's naming habits into the notation. The backend refuses `(error)` rules
+until the gating exists, since ungated they would run in the normal pass.
 
 ### 6.3 Left recursion has limits
 

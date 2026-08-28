@@ -78,8 +78,6 @@ fn json_error(src: &str) -> pegen::runtime::ParseError {
 
 #[test]
 fn an_unclosed_container_names_the_delimiter_it_wanted() {
-    // `'{' a=','.member+ &&'}'` — the forced item commits, so the failure is reported
-    // where the `}` was due rather than as a generic failure of `start`.
     let e = json_error("{\"a\": 1");
     assert_eq!(e.msg, "expected '}', found end of input");
     assert_eq!(e.pos, 7, "should point at the end of the input, not the start");
@@ -96,8 +94,7 @@ fn a_forced_item_reports_the_token_that_was_actually_there() {
 
 #[test]
 fn forcing_a_delimiter_does_not_break_the_valid_parses() {
-    // The commit must happen only after the members have matched: an empty object still
-    // has to reach the first alternative, and nesting must not trip the outer `&&`.
+    // The commit must land only after the members matched: `{}` still needs the first alt.
     for good in ["{}", "[]", "{\"a\": 1}", "[[1], {\"b\": []}]"] {
         assert!(json::Parser::parse(good).is_ok(), "should still parse {good:?}");
     }
@@ -105,10 +102,7 @@ fn forcing_a_delimiter_does_not_break_the_valid_parses() {
 
 #[test]
 fn an_unforced_failure_still_backtracks_to_a_generic_error() {
-    // The boundary of what `&&` buys here. A bare `{` never reaches the forced item: the
-    // first alternative fails on `}`, the second fails inside `member+`, and both are
-    // ordinary soft failures. Catching this needs either a third alternative written
-    // solely to fail (`'{' &&'}'`) or milestone 9's `invalid_*` pass.
+    // A bare `{` never reaches the forced item; both alternatives fail softly first.
     assert_eq!(json_error("{").msg, "syntax error");
 }
 
@@ -201,6 +195,8 @@ fn unsupported_constructs_fail_at_codegen_not_at_parse() {
     for (src, expected) in [
         ("start: 'a' ~ 'b'\n", "cut operator"),
         ("start: INDENT 'a'\n", "unknown token type"),
+        // Ungated, this would run in the normal pass and reject valid input.
+        ("start: NAME | bad\nbad (error): NUMBER\n", "error-recovery rule"),
     ] {
         assert!(pegen::compile(src).is_ok(), "{src:?} should still parse");
         let err = pegen::generate_rust(src, &Options::default()).unwrap_err();

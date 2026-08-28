@@ -78,8 +78,8 @@ pub struct Rule {
     pub span: Span,
     /// From the `(memo)` flag. Opt-in: CPython memoises 18 of 277 rules, not all of them.
     pub memo: bool,
-    /// Reserved for milestone 9. `invalid_*` rules run only in the second, error-
-    /// reporting pass, so that a bad recovery rule cannot degrade a good message.
+    /// From the `(error)` flag. Milestone 9 runs these only in the second, error-
+    /// reporting pass; ungated they would match during a normal parse.
     pub second_pass_only: bool,
     /// Computed in milestone 5. Always `false` here.
     pub left_recursive: bool,

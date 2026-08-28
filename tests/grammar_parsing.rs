@@ -92,9 +92,9 @@ fn rule_type_annotation_is_captured_verbatim() {
 
 #[test]
 fn rule_flags_are_parsed() {
-    let g = parse_ok("foo (memo): bar\nbaz (memo, left_rec): qux\n");
+    let g = parse_ok("foo (memo): bar\nbaz (memo, error): qux\n");
     assert_eq!(g.rules[0].flags, vec!["memo"]);
-    assert_eq!(g.rules[1].flags, vec!["memo", "left_rec"]);
+    assert_eq!(g.rules[1].flags, vec!["memo", "error"]);
 }
 
 #[test]

@@ -189,14 +189,8 @@ impl ParserState {
         self.peek().start
     }
 
-    /// The hard failure a forced item (`&&e`) raises when `e` does not match.
-    ///
-    /// `&&` is the grammar author saying "past this point the alternative is committed":
-    /// once `'{' member+` has matched, nothing else in the grammar starts that way, so
-    /// backtracking would throw away the one position that explains the failure and
-    /// report a generic error at the top of the document instead. `expected` is the
-    /// grammar's own rendering of the item, so the message stays accurate for free when
-    /// the grammar changes.
+    /// The hard failure a forced item (`&&e`) raises. `expected` is the grammar's own
+    /// rendering of the item, so the message tracks the grammar for free.
     pub fn forced_error(&self, expected: &str) -> ParseError {
         let t = self.peek();
         let found = if t.kind == TokenKind::EndMarker {

@@ -53,9 +53,8 @@ pub fn desugar(grammar: &cst::Grammar) -> Result<Ir> {
             alts,
             span: rule.span,
             memo,
-            // Reserved for milestone 9; the convention comes from `python.gram`, where
-            // 70 of 277 rules exist only to produce good syntax errors.
-            second_pass_only: rule.name.starts_with("invalid_"),
+            // Reserved for milestone 9.
+            second_pass_only: rule.flags.iter().any(|f| f == "error"),
             left_recursive: false,
         });
     }

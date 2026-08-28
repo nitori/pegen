@@ -82,9 +82,24 @@ impl<'a> Gen<'a> {
             ));
         }
 
-        // The entry point goes first, next to `new`: Rust does not care about order, and
-        // a reader opening the file wants the public API before several hundred lines of
-        // `_loop0_6`. A target with declare-before-use rules would emit it last instead.
+        // Nothing honours `(error)` yet, and ungated it would run in the normal pass and
+        // reject valid input — wrong, not merely unhelpful.
+        if let Some(rule) = self.ir.rules.iter().find(|r| r.second_pass_only) {
+            return Err(Diagnostic::new(
+                rule.span,
+                format!("rule `{}` is an error-recovery rule", rule.name),
+            )
+            .note(
+                "`(error)` rules must be gated to the second, error-reporting pass; the \
+                 two-pass driver arrives in milestone 9",
+            )
+            .note(
+                "emitting one as an ordinary alternative would let it match during a \
+                 normal parse and reject valid input",
+            ));
+        }
+
+        // Entry point first, next to `new`. A declare-before-use target would emit last.
         self.prelude();
         self.entry_point();
         for rule in &self.ir.rules {
@@ -345,10 +360,8 @@ impl {name} {{
                     )
                     .note("parsed since milestone 1; codegen lands in a later milestone"));
                 }
-                // `&&e` matches like a plain item but does not backtrack: failing it
-                // returns through the hard-error channel instead of breaking to the next
-                // alternative, so the diagnostic keeps the position where the grammar
-                // stopped agreeing with the input.
+                // `&&e` fails through the hard-error channel instead of backtracking,
+                // keeping the position where the grammar stopped agreeing.
                 ItemKind::Forced(inner) => {
                     let m = self.matcher(inner, rule)?;
                     let expected = quote(&self.describe_kind(inner));

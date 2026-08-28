@@ -116,7 +116,7 @@ fn stats(ir: &pegen::Ir) -> String {
          items          {items:>6}\n\
          actions        {actions:>6}\n\
          memo rules     {memo:>6}\n\
-         invalid_ rules {invalid:>6}\n",
+         error rules    {invalid:>6}\n",
         total = ir.rules.len(),
         declared = ir.declared().count(),
         synthetic = synthetic,
