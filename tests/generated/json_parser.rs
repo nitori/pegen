@@ -294,7 +294,7 @@ const SKIP_PATTERNS: &[rt::Dfa] = &[rt::Dfa { states: DFA_3 }];
 // sees a regex, which is what keeps the token definitions portable data.
 const DFA_0: &[rt::DfaState] = &[
     rt::DfaState { transitions: &[(34, 34, 1)], accepting: false },
-    rt::DfaState { transitions: &[(0, 33, 1), (34, 34, 2), (35, 91, 1), (92, 92, 3), (93, 127, 1), (194, 223, 4), (224, 224, 5), (225, 236, 6), (237, 237, 7), (238, 239, 6), (240, 240, 8), (241, 243, 9), (244, 244, 10)], accepting: false },
+    rt::DfaState { transitions: &[(32, 33, 1), (34, 34, 2), (35, 91, 1), (92, 92, 3), (93, 127, 1), (194, 223, 4), (224, 224, 5), (225, 236, 6), (237, 237, 7), (238, 239, 6), (240, 240, 8), (241, 243, 9), (244, 244, 10)], accepting: false },
     rt::DfaState { transitions: &[], accepting: true },
     rt::DfaState { transitions: &[(0, 9, 1), (11, 127, 1), (194, 223, 4), (224, 224, 5), (225, 236, 6), (237, 237, 7), (238, 239, 6), (240, 240, 8), (241, 243, 9), (244, 244, 10)], accepting: false },
     rt::DfaState { transitions: &[(128, 191, 1)], accepting: false },

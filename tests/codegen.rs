@@ -358,3 +358,47 @@ fn unsupported_constructs_fail_at_codegen_not_at_parse() {
         assert!(err.msg.contains(expected), "expected {expected:?}, got: {}", err.msg);
     }
 }
+
+// ---- a real document ---------------------------------------------------------
+
+/// A file rather than a string literal, because the inline cases above are all one line
+/// and a page of them still would not cover what a document does: newlines and tabs
+/// between tokens, multi-byte text, escapes, and nesting.
+#[test]
+fn the_json_parser_reads_a_whole_file() {
+    let src = include_str!("fixtures/sample.json");
+    let sexp = match json::Parser::parse(src) {
+        Ok(node) => node.sexp(),
+        Err(e) => panic!("failed to parse sample.json: {e}"),
+    };
+
+    // Multi-byte text survives the byte-oriented tokeniser intact.
+    assert!(sexp.contains("héllo wörld ☃ 😀 日本語"), "unicode was mangled");
+    // A `\"` inside a string must not end it.
+    assert!(sexp.contains(r#"quote:\" backslash:\\"#), "escapes were mangled");
+    // Every member of the top-level object is present.
+    for key in ["name", "version", "released", "homepage", "tags", "numbers", "deep"] {
+        assert!(sexp.contains(&format!("\"{key}\"")), "lost member `{key}`");
+    }
+}
+
+#[test]
+fn a_raw_control_character_in_a_string_is_rejected() {
+    // RFC 8259 requires these escaped. The token pattern excludes `\x00-\x1f`.
+    assert!(json::Parser::parse("\"a\nb\"").is_err(), "raw newline");
+    assert!(json::Parser::parse("\"a\tb\"").is_err(), "raw tab");
+    assert!(json::Parser::parse(r#""a\nb""#).is_ok(), "the escape is still fine");
+}
+
+#[test]
+fn json_handles_depth_and_bulk() {
+    let deep = format!("{}1{}", "[".repeat(64), "]".repeat(64));
+    assert!(json::Parser::parse(&deep).is_ok(), "64 levels of nesting");
+
+    let wide: String = (0..5000).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+    assert!(json::Parser::parse(&format!("[{wide}]")).is_ok(), "5000 elements");
+
+    let objects: String =
+        (0..1000).map(|i| format!("{{\"k\":{i}}}")).collect::<Vec<_>>().join(",");
+    assert!(json::Parser::parse(&format!("[{objects}]")).is_ok(), "1000 objects");
+}

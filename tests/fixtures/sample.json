@@ -1,0 +1,22 @@
+{
+  "name": "pegen",
+  "version": 3,
+  "released": false,
+  "homepage": null,
+
+  "tags": ["parser", "peg", "codegen"],
+
+  "unicode": "héllo wörld ☃ 😀 日本語",
+  "escapes": "quote:\" backslash:\\ newline:\n tab:\t codepoint:☺",
+
+  "numbers": [0, -1, 1.5, -2.25, 2e10, -3.5e-2, 1E+3, 0.0],
+
+  "empty": { "object": {}, "array": [], "nested": [[], {}] },
+
+  "deep": {
+    "one": { "two": { "three": { "four": [ { "five": true } ] } } }
+  },
+
+	"tabbed":	"a tab before and after the colon",
+  "trailing_whitespace_after_this_value": 1
+}
