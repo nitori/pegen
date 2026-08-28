@@ -5,39 +5,23 @@
 //! small is what makes adding a target cheap, so anything that starts accumulating here
 //! should probably be emitted into generated code instead.
 //!
-//! Scope so far: a generic [`Node`] tree and the memo cache. The declarative tokeniser
-//! (milestone 3) lands here later.
+//! Scope so far: a generic [`Node`] tree, the memo cache, and a table-driven tokeniser
+//! that interprets the token definitions the grammar declares.
 
 use std::collections::HashMap;
 use std::fmt;
 
+
 // ---- tokens -----------------------------------------------------------------
 
+/// There is no built-in token catalog (`PLAN.md` §3): a token type is whatever the
+/// grammar declared, identified by its index in [`TokenTable::names`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TokenKind {
-    Name,
-    Number,
-    String,
-    Op,
+    Type(u32),
+    /// Punctuation the grammar mentions, matched by text rather than by pattern.
+    Literal,
     EndMarker,
-}
-
-impl TokenKind {
-    /// Map a grammar-level token name (`NAME`, `NUMBER`, …) to a kind.
-    ///
-    /// The generator calls this at build time, so a grammar referring to a token this
-    /// tokeniser cannot produce — `INDENT`, say — fails at generation rather than
-    /// silently never matching.
-    pub fn from_grammar_name(name: &str) -> Option<TokenKind> {
-        Some(match name {
-            "NAME" => TokenKind::Name,
-            "NUMBER" => TokenKind::Number,
-            "STRING" => TokenKind::String,
-            "OP" => TokenKind::Op,
-            "ENDMARKER" => TokenKind::EndMarker,
-            _ => return None,
-        })
-    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -180,9 +164,14 @@ impl ParserState {
         Node::Token(t)
     }
 
-    /// Match a token by kind, e.g. `NAME`.
-    pub fn expect_kind(&mut self, kind: TokenKind) -> Option<Node> {
-        if self.peek().kind == kind { Some(self.advance()) } else { None }
+    /// Match a declared token type by its table index.
+    pub fn expect_kind(&mut self, kind: u32) -> Option<Node> {
+        if self.peek().kind == TokenKind::Type(kind) { Some(self.advance()) } else { None }
+    }
+
+    /// Match the end of input.
+    pub fn expect_end(&mut self) -> Option<Node> {
+        if self.peek().kind == TokenKind::EndMarker { Some(self.advance()) } else { None }
     }
 
     /// Match a hard keyword or punctuation written `'if'` or `'+'` in the grammar.
@@ -196,10 +185,10 @@ impl ParserState {
     }
 
     /// Match a soft keyword, written `"type"` — an identifier matched contextually
-    /// rather than reserved.
-    pub fn expect_soft_keyword(&mut self, text: &str) -> Option<Node> {
+    /// rather than reserved. `kind` is the grammar's identifier token type.
+    pub fn expect_soft_keyword(&mut self, kind: u32, text: &str) -> Option<Node> {
         let t = self.peek();
-        if t.kind == TokenKind::Name && t.text == text {
+        if t.kind == TokenKind::Type(kind) && t.text == text {
             Some(self.advance())
         } else {
             None
@@ -306,126 +295,125 @@ pub fn traced<P: HasState>(name: &str, p: &mut P, raw: fn(&mut P) -> PResult) ->
 
 // ---- tokeniser --------------------------------------------------------------
 
-/// A small hand-written tokeniser, sufficient for the milestone 2 example grammars.
+/// Everything the generator knows about a grammar's tokens, emitted as data.
 ///
-/// `literals` is the set of punctuation literals the grammar mentions, longest first, so
-/// that `**` is one token rather than two `*`. The generator collects it from the grammar
-/// and emits it alongside the parser — without that the tokeniser would need a hardcoded
-/// operator table, and would be wrong for any language whose operators differ.
+/// This is Axis A of `PLAN.md` §3: the token definitions live in the grammar file, and
+/// the runtime only interprets a table. Nothing here is language-specific.
+pub struct TokenTable {
+    /// Token type names. A `TokenKind::Type(i)` indexes this.
+    pub names: &'static [&'static str],
+    /// `(kind, automaton)` in **declaration order**.
+    pub patterns: &'static [(u32, Dfa)],
+    /// Automata whose matches are discarded — whitespace, comments.
+    pub skip: &'static [Dfa],
+    /// Punctuation literals the grammar mentions, longest first.
+    pub literals: &'static [&'static str],
+}
+
+/// A compiled token pattern. `states[0]` is the start state.
 ///
-/// That is a small preview of milestone 3, which moves the whole token definition into
-/// the grammar file. The rest of this function shows why that milestone is needed: a
-/// leading `-` is always an operator and never part of a number, which is right for
-/// `expr.peg` (`a - 1`) and wrong for JSON (`-1.5`). Which of those a grammar wants is
-/// exactly the kind of decision that belongs in the grammar rather than in the generator.
-pub fn tokenize(source: &str, literals: &[&str]) -> Result<Vec<Token>, ParseError> {
-    let chars: Vec<(usize, char)> = source.char_indices().collect();
+/// The generator does the regex work and emits this; the runtime never parses a pattern,
+/// which is what makes the token definitions portable data rather than a dependency.
+pub struct Dfa {
+    pub states: &'static [DfaState],
+}
+
+pub struct DfaState {
+    /// Sorted, non-overlapping `(lo, hi, target)` over bytes.
+    pub transitions: &'static [(u8, u8, u32)],
+    pub accepting: bool,
+}
+
+/// Longest prefix of `s` this automaton accepts, in bytes.
+///
+/// Byte-oriented: Unicode classes were encoded as UTF-8 byte sequences when the table was
+/// built, so this loop matches Unicode without knowing that Unicode exists. The table
+/// already encodes leftmost-first, so once a higher-priority thread has matched there are
+/// no transitions left to follow and this stops on its own.
+pub fn dfa_match(dfa: &Dfa, s: &str) -> Option<usize> {
+    let mut state = 0usize;
+    let mut last = dfa.states[0].accepting.then_some(0);
+
+    for (i, b) in s.as_bytes().iter().enumerate() {
+        let Some(&(_, _, next)) =
+            dfa.states[state].transitions.iter().find(|(lo, hi, _)| lo <= b && b <= hi)
+        else {
+            break;
+        };
+        state = next as usize;
+        if dfa.states[state].accepting {
+            last = Some(i + 1);
+        }
+    }
+    last
+}
+
+/// Match one token at `pos`. **First match wins**, in this order:
+///
+/// 1. `skip` patterns, repeatedly, discarding what they match;
+/// 2. punctuation literals, longest first, so `**` beats `*`;
+/// 3. declared token patterns, in declaration order.
+///
+/// Ordered choice rather than longest-match, so the tokeniser is as deterministic as the
+/// parser and for the same reason. The consequence is that declaration order is
+/// semantic: `INT` before `FLOAT` would take the `1` of `1.5` and leave `.5` behind.
+pub fn tokenize(source: &str, table: &TokenTable) -> Result<Vec<Token>, ParseError> {
     let mut out = Vec::new();
-    let mut i = 0;
+    let mut pos = 0usize;
 
-    let at = |i: usize| chars.get(i).map(|(_, c)| *c);
-    let off = |i: usize| {
-        chars.get(i).map(|(o, _)| *o).unwrap_or(source.len())
-    };
-
-    while i < chars.len() {
-        let c = chars[i].1;
-
-        if c.is_whitespace() {
-            i += 1;
-            continue;
-        }
-
-        let start = off(i);
-
-        if c.is_alphabetic() || c == '_' {
-            while at(i).is_some_and(|c| c.is_alphanumeric() || c == '_') {
-                i += 1;
-            }
-            out.push(Token {
-                kind: TokenKind::Name,
-                text: source[start..off(i)].to_string(),
-                start,
-                end: off(i),
-            });
-            continue;
-        }
-
-        if c.is_ascii_digit() {
-            while at(i).is_some_and(|c| c.is_ascii_digit()) {
-                i += 1;
-            }
-            if at(i) == Some('.') && at(i + 1).is_some_and(|c| c.is_ascii_digit()) {
-                i += 1;
-                while at(i).is_some_and(|c| c.is_ascii_digit()) {
-                    i += 1;
-                }
-            }
-            if matches!(at(i), Some('e') | Some('E')) {
-                let save = i;
-                i += 1;
-                if matches!(at(i), Some('+') | Some('-')) {
-                    i += 1;
-                }
-                if at(i).is_some_and(|c| c.is_ascii_digit()) {
-                    while at(i).is_some_and(|c| c.is_ascii_digit()) {
-                        i += 1;
-                    }
-                } else {
-                    i = save;
-                }
-            }
-            out.push(Token {
-                kind: TokenKind::Number,
-                text: source[start..off(i)].to_string(),
-                start,
-                end: off(i),
-            });
-            continue;
-        }
-
-        if c == '"' {
-            i += 1;
-            loop {
-                match at(i) {
-                    None => {
-                        return Err(ParseError {
-                            msg: "unterminated string".into(),
-                            pos: start,
-                        });
-                    }
-                    Some('\\') => i += 2,
-                    Some('"') => {
-                        i += 1;
+    'next: while pos < source.len() {
+        loop {
+            let mut advanced = false;
+            for dfa in table.skip {
+                match dfa_match(dfa, &source[pos..]) {
+                    Some(n) if n > 0 => {
+                        pos += n;
+                        advanced = true;
                         break;
                     }
-                    Some(_) => i += 1,
+                    _ => {}
                 }
             }
-            out.push(Token {
-                kind: TokenKind::String,
-                text: source[start..off(i)].to_string(),
-                start,
-                end: off(i),
-            });
-            continue;
+            if !advanced || pos >= source.len() {
+                break;
+            }
+        }
+        if pos >= source.len() {
+            break;
         }
 
-        // Longest-match against the grammar's punctuation, falling back to one character.
-        let rest = &source[start..];
-        let width = literals
-            .iter()
-            .find(|lit| rest.starts_with(**lit))
-            .map(|lit| lit.chars().count())
-            .unwrap_or(1);
-        i += width;
+        for lit in table.literals {
+            if source[pos..].starts_with(lit) {
+                out.push(Token {
+                    kind: TokenKind::Literal,
+                    text: (*lit).to_string(),
+                    start: pos,
+                    end: pos + lit.len(),
+                });
+                pos += lit.len();
+                continue 'next;
+            }
+        }
 
-        out.push(Token {
-            kind: TokenKind::Op,
-            text: source[start..off(i)].to_string(),
-            start,
-            end: off(i),
-        });
+        for (kind, dfa) in table.patterns {
+            match dfa_match(dfa, &source[pos..]) {
+                Some(n) if n > 0 => {
+                    let end = pos + n;
+                    out.push(Token {
+                        kind: TokenKind::Type(*kind),
+                        text: source[pos..end].to_string(),
+                        start: pos,
+                        end,
+                    });
+                    pos = end;
+                    continue 'next;
+                }
+                _ => {}
+            }
+        }
+
+        let c = source[pos..].chars().next().expect("pos is inside source");
+        return Err(ParseError { msg: format!("unexpected character `{c}`"), pos });
     }
 
     out.push(Token {
@@ -443,7 +431,22 @@ mod tests {
 
     #[test]
     fn the_memo_cache_is_indexed_by_rule_and_grown_on_demand() {
-        let mut s = ParserState::new(tokenize("a b c", &[]).unwrap());
+        // `[A-Za-z]+` and ` +`, by hand — the generator is what normally builds these.
+        const LETTERS: &[DfaState] = &[
+            DfaState { transitions: &[(b'A', b'Z', 1), (b'a', b'z', 1)], accepting: false },
+            DfaState { transitions: &[(b'A', b'Z', 1), (b'a', b'z', 1)], accepting: true },
+        ];
+        const SPACES: &[DfaState] = &[
+            DfaState { transitions: &[(b' ', b' ', 1)], accepting: false },
+            DfaState { transitions: &[(b' ', b' ', 1)], accepting: true },
+        ];
+        const TABLE: TokenTable = TokenTable {
+            names: &["NAME"],
+            patterns: &[(0, Dfa { states: LETTERS })],
+            skip: &[Dfa { states: SPACES }],
+            literals: &[],
+        };
+        let mut s = ParserState::new(tokenize("a b c", &TABLE).unwrap());
         assert!(s.memo.is_empty());
 
         assert_eq!(s.memo_get(0), None);

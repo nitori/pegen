@@ -19,6 +19,10 @@ use crate::meta::token::{TokKind, Token};
 /// opt into it by accident.
 pub const KNOWN_FLAGS: &[&str] = &["memo", "error"];
 
+/// Regex flags a token pattern may carry; the set is owned by the regex module, which
+/// is what actually has to honour them.
+pub use crate::regex::KNOWN_FLAGS as KNOWN_REGEX_FLAGS;
+
 pub fn parse(source: &str) -> Result<Grammar> {
     let tokens = lexer::lex(source)?;
     Parser { toks: tokens, pos: 0, source }.grammar()
@@ -52,6 +56,14 @@ impl<'a> Parser<'a> {
 
     fn at_op(&self, s: &str) -> bool {
         self.peek().is_op(s)
+    }
+
+    fn peek_at(&self, n: usize) -> &Token {
+        &self.toks[(self.pos + n).min(self.toks.len() - 1)]
+    }
+
+    fn at_name(&self, s: &str) -> bool {
+        self.peek().kind == TokKind::Name && self.peek().text == s
     }
 
     fn bump(&mut self) -> Token {
@@ -119,10 +131,17 @@ impl<'a> Parser<'a> {
             metas.push(self.meta()?);
         }
 
+        let mut tokens = Vec::new();
         let mut rules = Vec::new();
         while !self.at(TokKind::EndMarker) {
             // Stray NEWLINEs between rules are harmless.
             if self.eat(TokKind::Newline) {
+                continue;
+            }
+            // `tokens` is not reserved: only the following `{` makes it a block, so a
+            // grammar may still have a rule called `tokens`.
+            if self.at_name("tokens") && self.peek_at(1).is_op("{") {
+                tokens.extend(self.token_block()?);
                 continue;
             }
             rules.push(self.rule()?);
@@ -133,7 +152,74 @@ impl<'a> Parser<'a> {
         }
 
         let end = self.peek().span;
-        Ok(Grammar { metas, rules, span: start.to(end) })
+        Ok(Grammar { metas, tokens, rules, span: start.to(end) })
+    }
+
+    /// ```text
+    /// token_block: "tokens" "{" token_def+ "}" NEWLINE
+    /// token_def:   NAME "=" "|".regex+
+    /// ```
+    ///
+    /// Braces suppress layout in this lexer — the same reason action bodies can span
+    /// lines — so definitions carry no NEWLINE. They do not need one: a definition ends
+    /// where the next `NAME =` begins, which also lets a short block sit on one line.
+    fn token_block(&mut self) -> Result<Vec<TokenDef>> {
+        let open = self.bump().span; // `tokens`
+        self.expect_op("{")?;
+
+        let mut defs = Vec::new();
+        while !self.at_op("}") {
+            if self.at(TokKind::EndMarker) {
+                return Err(Diagnostic::new(open, "unterminated `tokens` block"));
+            }
+            defs.push(self.token_def()?);
+        }
+
+        self.expect_op("}")?;
+        self.eat(TokKind::Newline);
+
+        if defs.is_empty() {
+            return Err(Diagnostic::new(open, "`tokens` block is empty"));
+        }
+        Ok(defs)
+    }
+
+    fn token_def(&mut self) -> Result<TokenDef> {
+        let name = self.expect(TokKind::Name)?;
+        self.expect_op("=")?;
+
+        let mut patterns = vec![self.pattern()?];
+        while self.eat_op("|") {
+            patterns.push(self.pattern()?);
+        }
+
+        let span = name.span.to(patterns.last().expect("at least one pattern").span);
+        Ok(TokenDef { name: name.text, patterns, span })
+    }
+
+    /// A `Regex` token, split into its pattern and trailing flags.
+    fn pattern(&mut self) -> Result<Pattern> {
+        if !self.at(TokKind::Regex) {
+            return Err(self.err("expected a regex literal"));
+        }
+        let tok = self.bump();
+        let delim = tok.text.chars().next().expect("lexer keeps the delimiter");
+        let close = tok.text.rfind(delim).expect("lexer keeps the closing delimiter");
+
+        let regex = tok.text[delim.len_utf8()..close].to_string();
+        let flags = tok.text[close + delim.len_utf8()..].to_string();
+
+        for f in flags.chars() {
+            if !KNOWN_REGEX_FLAGS.contains(f) {
+                return Err(Diagnostic::new(
+                    tok.span,
+                    format!("unknown regex flag `{f}`"),
+                )
+                .note(format!("known flags: {KNOWN_REGEX_FLAGS}")));
+            }
+        }
+
+        Ok(Pattern { regex, flags, span: tok.span })
     }
 
     /// `meta: "@" NAME NEWLINE | "@" NAME NAME NEWLINE | "@" NAME STRING NEWLINE`

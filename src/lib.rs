@@ -20,6 +20,7 @@ pub mod backend;
 pub mod diag;
 pub mod ir;
 pub mod meta;
+pub mod regex;
 pub mod runtime;
 
 pub use diag::{Diagnostic, Result, Span};

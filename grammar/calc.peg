@@ -9,6 +9,12 @@
 # `expr` and `term` are left-recursive on purpose, so the tree shape records that the
 # operators bind left. The backend compiles them with seed-and-grow.
 
+tokens {
+    NAME   = /[A-Za-z_][A-Za-z0-9_]*/
+    NUMBER = /[0-9]+(?:\.[0-9]+)?/
+    skip   = /[ \t\r\n]+/
+}
+
 start[expr]: a=expr ENDMARKER { a }
 
 expr[expr]:

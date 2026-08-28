@@ -3,12 +3,10 @@
 // Start rule: `start`.
 // Actions are ignored at this milestone; every rule yields a generic `Node`.
 
-use pegen::runtime::{self as rt, Node, PResult, ParseError, ParserState, TokenKind, tokenize};
+use pegen::runtime::{self as rt, Node, PResult, ParseError, ParserState, tokenize};
 
-/// Punctuation the grammar mentions, longest first, so that the tokeniser matches `**`
-/// as one token rather than two. Alphanumeric literals are absent: those arrive as
-/// identifiers and are matched by text.
-const LITERALS: &[&str] = &[",", ":", "[", "]", "{", "}"];
+// The token tables are at the end of this file: they are data, and several hundred
+// lines of DFA transitions ahead of the parser would bury it.
 
 #[allow(dead_code)]
 pub struct Parser {
@@ -36,7 +34,7 @@ impl Parser {
 
     /// Parse `source`, returning the parse tree.
     pub fn parse(source: &str) -> Result<Node, ParseError> {
-        let tokens = tokenize(source, LITERALS)?;
+        let tokens = tokenize(source, &TABLE)?;
         let mut p = Self::new(tokens);
         match p.r_start()? {
             Some(node) => Ok(node),
@@ -53,7 +51,7 @@ impl Parser {
         // a=value ENDMARKER
         'alt0: {
             let Some(v0) = self.r_value()? else { break 'alt0; };
-            let Some(v1) = self.s.expect_kind(TokenKind::EndMarker) else { break 'alt0; };
+            let Some(v1) = self.s.expect_end() else { break 'alt0; };
             let _children: Vec<Node> = vec![v0, v1];
             return Ok(Some(Node::rule("start", _children)));
         }
@@ -83,7 +81,7 @@ impl Parser {
 
         // a=STRING
         'alt2: {
-            let Some(v0) = self.s.expect_kind(TokenKind::String) else { break 'alt2; };
+            let Some(v0) = self.s.expect_kind(0 /* STRING */) else { break 'alt2; };
             let _children: Vec<Node> = vec![v0];
             return Ok(Some(Node::rule("value", _children)));
         }
@@ -91,7 +89,7 @@ impl Parser {
 
         // a=NUMBER
         'alt3: {
-            let Some(v0) = self.s.expect_kind(TokenKind::Number) else { break 'alt3; };
+            let Some(v0) = self.s.expect_kind(1 /* NUMBER */) else { break 'alt3; };
             let _children: Vec<Node> = vec![v0];
             return Ok(Some(Node::rule("value", _children)));
         }
@@ -156,7 +154,7 @@ impl Parser {
 
         // k=STRING ':' v=value
         'alt0: {
-            let Some(v0) = self.s.expect_kind(TokenKind::String) else { break 'alt0; };
+            let Some(v0) = self.s.expect_kind(0 /* STRING */) else { break 'alt0; };
             let Some(v1) = self.s.expect_literal(":") else { break 'alt0; };
             let Some(v2) = self.r_value()? else { break 'alt0; };
             let _children: Vec<Node> = vec![v0, v1, v2];
@@ -268,3 +266,61 @@ impl Parser {
         Ok(None)
     }
 }
+
+// ---- token tables ----------------------------------------------------------
+
+/// Punctuation the grammar mentions, longest first, so that the tokeniser matches `**`
+/// as one token rather than two. Alphanumeric literals are absent: those arrive as
+/// identifiers and are matched by text.
+const LITERALS: &[&str] = &[",", ":", "[", "]", "{", "}"];
+
+/// Token types, in declaration order — the index is the kind generated code matches on.
+const TOKEN_NAMES: &[&str] = &["STRING", "NUMBER", "NAME"];
+
+const TABLE: rt::TokenTable = rt::TokenTable {
+    names: TOKEN_NAMES,
+    patterns: TOKEN_PATTERNS,
+    skip: SKIP_PATTERNS,
+    literals: LITERALS,
+};
+
+/// `(kind, automaton)`. First match wins, so order is significant.
+const TOKEN_PATTERNS: &[(u32, rt::Dfa)] = &[(0, rt::Dfa { states: DFA_0 }), (1, rt::Dfa { states: DFA_1 }), (2, rt::Dfa { states: DFA_2 })];
+
+/// Matched and discarded: whitespace, comments.
+const SKIP_PATTERNS: &[rt::Dfa] = &[rt::Dfa { states: DFA_3 }];
+
+// Each pattern compiled to a DFA by the generator. The runtime walks these and never
+// sees a regex, which is what keeps the token definitions portable data.
+const DFA_0: &[rt::DfaState] = &[
+    rt::DfaState { transitions: &[(34, 34, 1)], accepting: false },
+    rt::DfaState { transitions: &[(0, 33, 1), (34, 34, 2), (35, 91, 1), (92, 92, 3), (93, 127, 1), (194, 223, 4), (224, 224, 5), (225, 236, 6), (237, 237, 7), (238, 239, 6), (240, 240, 8), (241, 243, 9), (244, 244, 10)], accepting: false },
+    rt::DfaState { transitions: &[], accepting: true },
+    rt::DfaState { transitions: &[(0, 9, 1), (11, 127, 1), (194, 223, 4), (224, 224, 5), (225, 236, 6), (237, 237, 7), (238, 239, 6), (240, 240, 8), (241, 243, 9), (244, 244, 10)], accepting: false },
+    rt::DfaState { transitions: &[(128, 191, 1)], accepting: false },
+    rt::DfaState { transitions: &[(160, 191, 4)], accepting: false },
+    rt::DfaState { transitions: &[(128, 191, 4)], accepting: false },
+    rt::DfaState { transitions: &[(128, 159, 4)], accepting: false },
+    rt::DfaState { transitions: &[(144, 191, 6)], accepting: false },
+    rt::DfaState { transitions: &[(128, 191, 6)], accepting: false },
+    rt::DfaState { transitions: &[(128, 143, 6)], accepting: false },
+];
+const DFA_1: &[rt::DfaState] = &[
+    rt::DfaState { transitions: &[(45, 45, 1), (48, 48, 2), (49, 57, 3)], accepting: false },
+    rt::DfaState { transitions: &[(48, 48, 2), (49, 57, 3)], accepting: false },
+    rt::DfaState { transitions: &[(46, 46, 4), (69, 69, 5), (101, 101, 5)], accepting: true },
+    rt::DfaState { transitions: &[(46, 46, 4), (48, 57, 3), (69, 69, 5), (101, 101, 5)], accepting: true },
+    rt::DfaState { transitions: &[(48, 57, 6)], accepting: false },
+    rt::DfaState { transitions: &[(43, 43, 7), (45, 45, 7), (48, 57, 8)], accepting: false },
+    rt::DfaState { transitions: &[(48, 57, 6), (69, 69, 5), (101, 101, 5)], accepting: true },
+    rt::DfaState { transitions: &[(48, 57, 8)], accepting: false },
+    rt::DfaState { transitions: &[(48, 57, 8)], accepting: true },
+];
+const DFA_2: &[rt::DfaState] = &[
+    rt::DfaState { transitions: &[(65, 90, 1), (95, 95, 1), (97, 122, 1)], accepting: false },
+    rt::DfaState { transitions: &[(48, 57, 1), (65, 90, 1), (95, 95, 1), (97, 122, 1)], accepting: true },
+];
+const DFA_3: &[rt::DfaState] = &[
+    rt::DfaState { transitions: &[(9, 10, 1), (13, 13, 1), (32, 32, 1)], accepting: false },
+    rt::DfaState { transitions: &[(9, 10, 1), (13, 13, 1), (32, 32, 1)], accepting: true },
+];

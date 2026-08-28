@@ -8,6 +8,14 @@
 # Until then this is the grammar the Rust backend can actually run, so it doubles as the
 # milestone 2 exercise for groups, alternation inside groups, `*`, optionals and gathers.
 
+# NUMBER has no leading `-` here: `-` is an operator, so `a - 1` must be three tokens.
+# The opposite choice is right for JSON, which is the point of declaring it per grammar.
+tokens {
+    NAME   = /[A-Za-z_][A-Za-z0-9_]*/
+    NUMBER = /[0-9]+(?:\.[0-9]+)?/
+    skip   = /[ \t\r\n]+/
+}
+
 start: expression ENDMARKER
 
 expression: term (add_op term)*

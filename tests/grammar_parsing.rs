@@ -201,3 +201,51 @@ fn the_meta_grammar_parses_itself() {
         "meta.peg should declare a `start` rule"
     );
 }
+
+// ---- token blocks -------------------------------------------------------------
+
+#[test]
+fn both_regex_delimiters_parse_and_carry_flags() {
+    let g = parse_ok(
+        "tokens { A = /[0-9]+/ B = @https?://x@ C = @foo|bar@i D = /a\\/b/ }\nstart: A\n",
+    );
+    let pat = |i: usize| &g.tokens[i].patterns[0];
+
+    assert_eq!(pat(0).regex, "[0-9]+");
+    // `@…@` is the point: no escaping for a pattern full of slashes.
+    assert_eq!(pat(1).regex, "https?://x");
+    assert_eq!(pat(2).regex, "foo|bar");
+    assert_eq!(pat(2).flags, "i");
+    // `\/` inside `/…/` is the delimiter escaped; the engine must not see the backslash.
+    assert_eq!(pat(3).regex, "a/b");
+}
+
+#[test]
+fn a_token_may_have_alternative_patterns() {
+    let g = parse_ok("tokens { skip = /[ \\t]+/ | /#[^\\n]*/ }\nstart: NAME\n");
+    assert_eq!(g.tokens[0].name, "skip");
+    assert_eq!(g.tokens[0].patterns.len(), 2);
+    // A `#` inside a pattern is not a comment.
+    assert_eq!(g.tokens[0].patterns[1].regex, "#[^\\n]*");
+}
+
+#[test]
+fn regex_delimiters_are_only_special_after_a_pattern_marker() {
+    // `@` still introduces a meta, and `tokens` is still usable as a rule name.
+    let g = parse_ok("@class \"Foo\"\ntokens: NAME\nstart: tokens\n");
+    assert_eq!(g.metas[0].name, "class");
+    assert!(g.tokens.is_empty());
+    assert_eq!(g.rules[0].name, "tokens");
+}
+
+#[test]
+fn an_unterminated_regex_is_an_error() {
+    let err = meta::parse("tokens { A = /[0-9]+ }\nstart: A\n").unwrap_err();
+    assert!(err.msg.contains("unterminated regex"), "{}", err.msg);
+}
+
+#[test]
+fn an_unknown_regex_flag_is_an_error() {
+    let err = meta::parse("tokens { A = /a/z }\nstart: A\n").unwrap_err();
+    assert!(err.msg.contains("unknown regex flag `z`"), "{}", err.msg);
+}

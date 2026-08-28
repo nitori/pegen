@@ -254,6 +254,13 @@ impl Lexer {
             return self.lex_string(c, start);
         }
 
+        // A regex literal, but only directly after `=` or `|` — the positions where a
+        // token pattern can appear. Elsewhere `@` introduces a meta and `/` is an
+        // ordinary operator, so this needs no lexer mode.
+        if (c == '/' || c == '@') && self.after_pattern_marker() {
+            return self.lex_regex(c, start);
+        }
+
         // Everything else is a single-character operator. Keeping operators
         // single-character is deliberate: the parser never needs multi-character
         // operators (`&&` is two `&` tokens, exactly as in CPython's metagrammar), and
@@ -267,6 +274,65 @@ impl Lexer {
             _ => {}
         }
         self.push(TokKind::Op, text, start);
+        Ok(())
+    }
+
+    /// True when the previous token was `=` or `|`, the only places a pattern follows.
+    fn after_pattern_marker(&self) -> bool {
+        matches!(self.out.last(), Some(t) if t.is_op("=") || t.is_op("|"))
+    }
+
+    /// `/re/flags` or `@re@flags`. `\<delim>` is the only escape the lexer resolves —
+    /// everything else reaches the regex engine untouched.
+    fn lex_regex(&mut self, delim: char, start: Pos) -> Result<()> {
+        self.bump();
+        let mut text = String::new();
+        text.push(delim);
+
+        loop {
+            match self.peek() {
+                None | Some('\n') => {
+                    return Err(Diagnostic::new(
+                        Span::new(start, self.pos()),
+                        "unterminated regex literal",
+                    ));
+                }
+                // `\/` inside `/…/` means a literal delimiter. The regex engine would
+                // reject the escape, so drop the backslash here.
+                Some('\\') if self.peek_at(1) == Some(delim) => {
+                    self.bump();
+                    self.bump();
+                    text.push(delim);
+                }
+                Some('\\') => {
+                    text.push('\\');
+                    self.bump();
+                    if let Some(c) = self.bump() {
+                        text.push(c);
+                    }
+                }
+                Some(c) if c == delim => {
+                    self.bump();
+                    text.push(delim);
+                    break;
+                }
+                Some(c) => {
+                    text.push(c);
+                    self.bump();
+                }
+            }
+        }
+
+        while let Some(c) = self.peek() {
+            if c.is_ascii_alphabetic() {
+                text.push(c);
+                self.bump();
+            } else {
+                break;
+            }
+        }
+
+        self.push(TokKind::Regex, text, start);
         Ok(())
     }
 

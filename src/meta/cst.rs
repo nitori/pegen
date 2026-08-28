@@ -12,7 +12,27 @@ use crate::diag::Span;
 #[derive(Clone, Debug)]
 pub struct Grammar {
     pub metas: Vec<Meta>,
+    /// Contents of the `tokens { … }` block. Empty when the grammar declares none, in
+    /// which case the backend falls back to its built-in token set.
+    pub tokens: Vec<TokenDef>,
     pub rules: Vec<Rule>,
+    pub span: Span,
+}
+
+/// One line of a `tokens { … }` block: `NAME = /re/ | /re2/i`.
+#[derive(Clone, Debug)]
+pub struct TokenDef {
+    pub name: String,
+    pub patterns: Vec<Pattern>,
+    pub span: Span,
+}
+
+/// A regex literal, with delimiters stripped and `\<delim>` already resolved.
+#[derive(Clone, Debug)]
+pub struct Pattern {
+    pub regex: String,
+    /// Trailing flag letters, e.g. `i`.
+    pub flags: String,
     pub span: Span,
 }
 

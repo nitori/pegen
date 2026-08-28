@@ -47,6 +47,9 @@ pub struct Meta {
 #[derive(Clone, Debug)]
 pub struct Ir {
     pub metas: Vec<Meta>,
+    /// Declared token types, in source order. Empty when the grammar has no `tokens`
+    /// block, which means the backend's built-in set applies.
+    pub tokens: Vec<TokenDef>,
     /// Declared rules first, in source order, then synthetic ones. `rules[i].id == i`.
     pub rules: Vec<Rule>,
     pub start: RuleId,
@@ -63,6 +66,42 @@ impl Ir {
 
     pub fn synthetic(&self) -> impl Iterator<Item = &Rule> {
         self.rules.iter().filter(|r| r.kind.is_synthetic())
+    }
+}
+
+/// A declared token type. `skip` is the reserved name for what the tokeniser discards.
+#[derive(Clone, Debug)]
+pub struct TokenDef {
+    pub name: String,
+    /// Alternative patterns, already combined-ready; each carries its own flags.
+    pub patterns: Vec<Pattern>,
+    pub span: Span,
+}
+
+impl TokenDef {
+    pub const SKIP: &'static str = "skip";
+
+    pub fn is_skip(&self) -> bool {
+        self.name == Self::SKIP
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Pattern {
+    pub regex: String,
+    pub flags: String,
+    pub span: Span,
+}
+
+impl Pattern {
+    /// The pattern with its flags folded in as an inline group, which is how every
+    /// engine we target spells them.
+    pub fn source(&self) -> String {
+        if self.flags.is_empty() {
+            self.regex.clone()
+        } else {
+            format!("(?{}:{})", self.flags, self.regex)
+        }
     }
 }
 

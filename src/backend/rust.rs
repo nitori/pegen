@@ -23,7 +23,93 @@ use std::fmt::Write as _;
 
 use crate::diag::{Diagnostic, Result};
 use crate::ir::{Alt, Ir, Item, ItemKind, Rule, RuleKind};
-use crate::runtime::TokenKind;
+use crate::regex::{self, Dfa};
+/// Synthesised by the tokeniser rather than declared, so it is never in the table.
+const ENDMARKER: &str = "ENDMARKER";
+
+/// What a grammar gets when it declares no `tokens { … }` block, so that grammars
+/// written before the block existed still generate. Ordered: first match wins.
+const DEFAULT_TOKENS: &[(&str, &[&str])] = &[
+    ("NAME", &["[A-Za-z_][A-Za-z0-9_]*"]),
+    ("NUMBER", &[r"[0-9]+(\.[0-9]+)?"]),
+    ("STRING", &[r#""(?:[^"\\]|\\.)*""#, r"'(?:[^'\\]|\\.)*'"]),
+    ("skip", &[r"[ \t\r\n]+"]),
+];
+
+/// The token types of one grammar, with every pattern compiled to an automaton.
+///
+/// Rust has no regex in its standard library, so the alternatives are a crate dependency
+/// or a table. A table is also what a C backend will need, whereas a Python or JavaScript
+/// backend would skip this entirely and emit the pattern source for `re` / `RegExp`.
+/// Compiling here is this backend's answer, not the pipeline's.
+struct Tokens {
+    names: Vec<String>,
+    /// `(index into names, automaton)`, in declaration order.
+    patterns: Vec<(usize, Dfa)>,
+    skip: Vec<Dfa>,
+}
+
+impl Tokens {
+    fn new(ir: &Ir) -> Result<Tokens> {
+        let mut t = Tokens { names: Vec::new(), patterns: Vec::new(), skip: Vec::new() };
+        let fallback = ir.rule(ir.start).span;
+
+        if ir.tokens.is_empty() {
+            for (name, pats) in DEFAULT_TOKENS {
+                let dfas = pats
+                    .iter()
+                    .map(|p| regex::build(p, "", fallback))
+                    .collect::<Result<Vec<_>>>()?;
+                t.add(name, dfas);
+            }
+        } else {
+            for def in &ir.tokens {
+                let dfas = def
+                    .patterns
+                    .iter()
+                    .map(|p| regex::build(&p.regex, &p.flags, p.span))
+                    .collect::<Result<Vec<_>>>()?;
+                t.add(&def.name, dfas);
+            }
+        }
+        Ok(t)
+    }
+
+    fn add(&mut self, name: &str, dfas: Vec<Dfa>) {
+        if name == crate::ir::TokenDef::SKIP {
+            self.skip.extend(dfas);
+            return;
+        }
+        let idx = self.names.len();
+        self.names.push(name.to_string());
+        self.patterns.extend(dfas.into_iter().map(|d| (idx, d)));
+    }
+
+    /// Every automaton in emission order, so each gets a stable `DFA_n` name.
+    fn all(&self) -> impl Iterator<Item = &Dfa> {
+        self.patterns.iter().map(|(_, d)| d).chain(self.skip.iter())
+    }
+}
+
+/// Render one automaton as a `const` table.
+fn dfa_const(i: usize, dfa: &Dfa) -> String {
+    let mut out = format!("const DFA_{i}: &[rt::DfaState] = &[\n");
+    for st in &dfa.states {
+        let t = st
+            .transitions
+            .iter()
+            .map(|(lo, hi, to)| format!("({lo}, {hi}, {to})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(
+            out,
+            "    rt::DfaState {{ transitions: &[{t}], accepting: {} }},",
+            st.accepting
+        );
+    }
+    out.push_str("];\n");
+    out
+}
 
 pub struct Options {
     /// Module path where the runtime lives, as written in the generated `use`.
@@ -46,12 +132,13 @@ impl Default for Options {
 }
 
 pub fn generate(ir: &Ir, opts: &Options) -> Result<String> {
-    Gen { ir, opts, out: String::new() }.run()
+    Gen { ir, opts, tokens: Tokens::new(ir)?, out: String::new() }.run()
 }
 
 struct Gen<'a> {
     ir: &'a Ir,
     opts: &'a Options,
+    tokens: Tokens,
     out: String,
 }
 
@@ -107,6 +194,7 @@ impl<'a> Gen<'a> {
             self.rule(rule)?;
         }
         self.out.push_str("}\n");
+        self.token_tables();
         Ok(self.out)
     }
 
@@ -117,8 +205,6 @@ impl<'a> Gen<'a> {
         let name = &self.opts.parser_name;
         let start = &self.ir.rule(self.ir.start).name;
 
-        let literals = self.punctuation_literals();
-
         let _ = write!(
             self.out,
             "\
@@ -127,12 +213,10 @@ impl<'a> Gen<'a> {
 // Start rule: `{start}`.
 // Actions are ignored at this milestone; every rule yields a generic `Node`.
 
-use {rt}::{{self as rt, Node, PResult, ParseError, ParserState, TokenKind, tokenize}};
+use {rt}::{{self as rt, Node, PResult, ParseError, ParserState, tokenize}};
 
-/// Punctuation the grammar mentions, longest first, so that the tokeniser matches `**`
-/// as one token rather than two. Alphanumeric literals are absent: those arrive as
-/// identifiers and are matched by text.
-const LITERALS: &[&str] = &[{literals}];
+// The token tables are at the end of this file: they are data, and several hundred
+// lines of DFA transitions ahead of the parser would bury it.
 
 #[allow(dead_code)]
 pub struct {name} {{
@@ -161,6 +245,63 @@ impl {name} {{
         );
     }
 
+    /// The token tables, emitted last.
+    ///
+    /// Rust does not care where a `const` sits, and a reader opening the file wants the
+    /// parser, not a wall of transition ranges. A target with declare-before-use rules
+    /// would have to emit these first.
+    fn token_tables(&mut self) {
+        let literals = self.punctuation_literals();
+        let token_names =
+            self.tokens.names.iter().map(|n| quote(n)).collect::<Vec<_>>().join(", ");
+        let dfas: String =
+            self.tokens.all().enumerate().map(|(i, d)| dfa_const(i, d)).collect();
+        let token_patterns = self
+            .tokens
+            .patterns
+            .iter()
+            .enumerate()
+            .map(|(i, (k, _))| format!("({k}, rt::Dfa {{ states: DFA_{i} }})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let skip_start = self.tokens.patterns.len();
+        let skip_patterns = (skip_start..skip_start + self.tokens.skip.len())
+            .map(|i| format!("rt::Dfa {{ states: DFA_{i} }}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        let _ = write!(
+            self.out,
+            "
+// ---- token tables ----------------------------------------------------------
+
+/// Punctuation the grammar mentions, longest first, so that the tokeniser matches `**`
+/// as one token rather than two. Alphanumeric literals are absent: those arrive as
+/// identifiers and are matched by text.
+const LITERALS: &[&str] = &[{literals}];
+
+/// Token types, in declaration order — the index is the kind generated code matches on.
+const TOKEN_NAMES: &[&str] = &[{token_names}];
+
+const TABLE: rt::TokenTable = rt::TokenTable {{
+    names: TOKEN_NAMES,
+    patterns: TOKEN_PATTERNS,
+    skip: SKIP_PATTERNS,
+    literals: LITERALS,
+}};
+
+/// `(kind, automaton)`. First match wins, so order is significant.
+const TOKEN_PATTERNS: &[(u32, rt::Dfa)] = &[{token_patterns}];
+
+/// Matched and discarded: whitespace, comments.
+const SKIP_PATTERNS: &[rt::Dfa] = &[{skip_patterns}];
+
+// Each pattern compiled to a DFA by the generator. The runtime walks these and never
+// sees a regex, which is what keeps the token definitions portable data.
+{dfas}"
+        );
+    }
+
     fn entry_point(&mut self) {
         let start = self.method_name(self.ir.rule(self.ir.start));
         let _ = write!(
@@ -168,7 +309,7 @@ impl {name} {{
             "
     /// Parse `source`, returning the parse tree.
     pub fn parse(source: &str) -> Result<Node, ParseError> {{
-        let tokens = tokenize(source, LITERALS)?;
+        let tokens = tokenize(source, &TABLE)?;
         let mut p = Self::new(tokens);
         match p.{start}()? {{
             Some(node) => Ok(node),
@@ -205,6 +346,22 @@ impl {name} {{
         lits.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()));
 
         lits.iter().map(|l| quote(l)).collect::<Vec<_>>().join(", ")
+    }
+
+    /// Resolve a token name to its table index.
+    fn token_index(&self, name: &str, rule: &Rule) -> Result<usize> {
+        if let Some(i) = self.tokens.names.iter().position(|n| n == name) {
+            return Ok(i);
+        }
+        let known = self.tokens.names.join(", ");
+        let mut d = Diagnostic::new(rule.span, format!("unknown token type `{name}`"));
+        if self.ir.tokens.is_empty() {
+            d = d.note(format!("this grammar declares no `tokens {{ … }}` block, so the \
+                                built-in set applies: {known}, {ENDMARKER}"));
+        } else {
+            d = d.note(format!("declared token types: {known}, {ENDMARKER}"));
+        }
+        Err(d)
     }
 
     /// Rule names are prefixed to form method names.
@@ -434,19 +591,13 @@ impl {name} {{
                 let callee = self.method_name(self.ir.rule(*id));
                 Matcher { expr: format!("self.{callee}()"), fallible: true }
             }
+            ItemKind::Token(name) if name == ENDMARKER => {
+                Matcher { expr: "self.s.expect_end()".into(), fallible: false }
+            }
             ItemKind::Token(name) => {
-                let Some(kind) = TokenKind::from_grammar_name(name) else {
-                    return Err(Diagnostic::new(
-                        rule.span,
-                        format!("unknown token type `{name}`"),
-                    )
-                    .note(
-                        "the milestone 2 tokeniser provides NAME, NUMBER, STRING, OP and \
-                         ENDMARKER; a `tokens { … }` section arrives in milestone 3",
-                    ));
-                };
+                let kind = self.token_index(name, rule)?;
                 Matcher {
-                    expr: format!("self.s.expect_kind(TokenKind::{kind:?})"),
+                    expr: format!("self.s.expect_kind({kind} /* {name} */)"),
                     fallible: false,
                 }
             }
@@ -454,10 +605,15 @@ impl {name} {{
                 expr: format!("self.s.expect_literal({})", quote(k)),
                 fallible: false,
             },
-            ItemKind::SoftKeyword(k) => Matcher {
-                expr: format!("self.s.expect_soft_keyword({})", quote(k)),
-                fallible: false,
-            },
+            // A soft keyword is an identifier matched by text, so it needs to know which
+            // declared type the identifiers are. By convention that is `NAME`.
+            ItemKind::SoftKeyword(k) => {
+                let kind = self.token_index("NAME", rule)?;
+                Matcher {
+                    expr: format!("self.s.expect_soft_keyword({kind}, {})", quote(k)),
+                    fallible: false,
+                }
+            }
             // Nesting beyond one level cannot occur: the desugarer lifts groups into
             // rules, so an inner kind is always a leaf.
             ItemKind::Optional(_)

@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 
 use crate::diag::{Diagnostic, Result, Span};
-use crate::ir::{Action, Alt, Ir, Item, ItemKind, Meta, Rule, RuleId, RuleKind};
+use crate::ir::{self, Action, Alt, Ir, Item, ItemKind, Meta, Rule, RuleId, RuleKind};
 use crate::meta::cst;
 
 pub fn desugar(grammar: &cst::Grammar) -> Result<Ir> {
@@ -84,7 +84,7 @@ pub fn desugar(grammar: &cst::Grammar) -> Result<Ir> {
     rules.extend(d.synth);
     debug_assert!(rules.iter().enumerate().all(|(i, r)| r.id.0 == i));
 
-    Ok(Ir { metas, rules, start })
+    Ok(Ir { metas, tokens: tokens(grammar)?, rules, start })
 }
 
 struct Desugar<'a> {
@@ -338,6 +338,54 @@ fn key_kind(kind: &ItemKind) -> String {
         ItemKind::Forced(inner) => format!("F{}", key_kind(inner)),
         ItemKind::Cut => "~".to_string(),
     }
+}
+
+/// Lower the `tokens { … }` block, checking names and compiling nothing.
+///
+/// Whether a pattern is a valid regex is the backend's business — the front end only has
+/// to know that the names are usable and distinct.
+fn tokens(grammar: &cst::Grammar) -> Result<Vec<ir::TokenDef>> {
+    let mut out: Vec<ir::TokenDef> = Vec::new();
+
+    for def in &grammar.tokens {
+        if let Some(prev) = out.iter().find(|d| d.name == def.name) {
+            return Err(Diagnostic::new(
+                def.span,
+                format!("token `{}` is declared more than once", def.name),
+            )
+            .note(format!("first declared at line {}", prev.span.start.line)));
+        }
+        if def.name != ir::TokenDef::SKIP && !is_token_name(&def.name) {
+            return Err(Diagnostic::new(
+                def.span,
+                format!("token name `{}` must be upper case", def.name),
+            )
+            .note("upper case is how a token reference is told from a rule reference")
+            .note("`skip` is the one exception, naming what the tokeniser discards"));
+        }
+
+        // Checked here, not in a backend: the portable subset is what makes a pattern
+        // mean the same thing whether a target compiles it or hands it to its own engine.
+        for p in &def.patterns {
+            crate::regex::validate(&p.regex, &p.flags, p.span)?;
+        }
+
+        out.push(ir::TokenDef {
+            name: def.name.clone(),
+            patterns: def
+                .patterns
+                .iter()
+                .map(|p| ir::Pattern {
+                    regex: p.regex.clone(),
+                    flags: p.flags.clone(),
+                    span: p.span,
+                })
+                .collect(),
+            span: def.span,
+        });
+    }
+
+    Ok(out)
 }
 
 /// Upper-case names denote tokens — the convention `python.gram` documents and uses.

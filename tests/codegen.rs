@@ -79,6 +79,66 @@ fn json_rejects_malformed_input() {
     }
 }
 
+// ---- declared tokens ----------------------------------------------------------
+
+#[test]
+fn json_lexes_negative_numbers_as_one_token() {
+    // The milestone 3 case. `NUMBER` owns its leading `-` in json.peg, so this is one
+    // token; the hand-written tokeniser it replaced always made `-` an operator.
+    assert_eq!(json_sexp("-1.5"), "(start (value -1.5) <EndMarker>)");
+    assert_eq!(json_sexp("[-1, 2e10, -3.5e-2]").matches('-').count(), 3);
+}
+
+#[test]
+fn the_same_lexeme_splits_differently_per_grammar() {
+    // Nothing in the generator decides this — expr.peg leaves `-` to the grammar, so
+    // `1 - 2` is three tokens there and `-1` is one in JSON.
+    assert!(expr::Parser::parse("1 - 2").is_ok());
+    assert_eq!(calc_sexp("1 - 2").matches('-').count(), 1);
+    assert!(json::Parser::parse("1 - 2").is_err(), "JSON has no `-` operator");
+}
+
+#[test]
+fn declaration_order_decides_the_match() {
+    // First match wins, so a prefix pattern declared first shadows a longer one.
+    let ordered = "tokens { FLOAT = /[0-9]+\\.[0-9]+/ INT = /[0-9]+/ skip = /[ ]+/ }\n\
+                   start: FLOAT ENDMARKER\n";
+    let shadowed = "tokens { INT = /[0-9]+/ FLOAT = /[0-9]+\\.[0-9]+/ skip = /[ ]+/ }\n\
+                    start: FLOAT ENDMARKER\n";
+
+    let a = pegen::compile(ordered).unwrap();
+    let b = pegen::compile(shadowed).unwrap();
+    assert_eq!(a.tokens[0].name, "FLOAT");
+    assert_eq!(b.tokens[0].name, "INT");
+}
+
+#[test]
+fn a_grammar_without_a_tokens_block_gets_the_built_in_set() {
+    let out = pegen::generate_rust("start: NAME ENDMARKER\n", &Options::default()).unwrap();
+    assert!(out.contains(r#"const TOKEN_NAMES: &[&str] = &["NAME", "NUMBER", "STRING"]"#));
+}
+
+#[test]
+fn an_undeclared_token_is_refused() {
+    let src = "tokens { NAME = /[a-z]+/ }\nstart: NUMBER ENDMARKER\n";
+    let err = pegen::generate_rust(src, &Options::default()).unwrap_err();
+    assert!(err.msg.contains("unknown token type `NUMBER`"), "{}", err.msg);
+    assert!(err.notes.iter().any(|n| n.contains("declared token types: NAME")));
+}
+
+#[test]
+fn token_names_must_be_upper_case() {
+    let err = pegen::compile("tokens { num = /[0-9]+/ }\nstart: NAME\n").unwrap_err();
+    assert!(err.msg.contains("must be upper case"), "{}", err.msg);
+}
+
+#[test]
+fn a_duplicate_token_is_refused() {
+    let src = "tokens { NAME = /[a-z]+/ NAME = /[A-Z]+/ }\nstart: NAME\n";
+    let err = pegen::compile(src).unwrap_err();
+    assert!(err.msg.contains("declared more than once"), "{}", err.msg);
+}
+
 // ---- left recursion ----------------------------------------------------------
 
 fn calc_sexp(src: &str) -> String {

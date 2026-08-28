@@ -11,6 +11,8 @@ pub enum TokKind {
     Number,
     /// `'if'` or `"type"` — quotes are retained in `text`.
     String,
+    /// `/[0-9]+/i` or `@a/b@` — delimiters and flags are retained in `text`.
+    Regex,
     /// Any single punctuation character.
     Op,
     /// End of a logical line.
