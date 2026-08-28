@@ -70,6 +70,48 @@ fn json_rejects_malformed_input() {
     }
 }
 
+// ---- forced items (`&&`) -----------------------------------------------------
+
+fn json_error(src: &str) -> pegen::runtime::ParseError {
+    json::Parser::parse(src).expect_err("should have been rejected")
+}
+
+#[test]
+fn an_unclosed_container_names_the_delimiter_it_wanted() {
+    // `'{' a=','.member+ &&'}'` — the forced item commits, so the failure is reported
+    // where the `}` was due rather than as a generic failure of `start`.
+    let e = json_error("{\"a\": 1");
+    assert_eq!(e.msg, "expected '}', found end of input");
+    assert_eq!(e.pos, 7, "should point at the end of the input, not the start");
+
+    assert_eq!(json_error("[1, 2").msg, "expected ']', found end of input");
+}
+
+#[test]
+fn a_forced_item_reports_the_token_that_was_actually_there() {
+    let e = json_error("{\"a\": 1 \"b\"");
+    assert_eq!(e.msg, "expected '}', found `\"b\"`");
+    assert_eq!(e.pos, 8);
+}
+
+#[test]
+fn forcing_a_delimiter_does_not_break_the_valid_parses() {
+    // The commit must happen only after the members have matched: an empty object still
+    // has to reach the first alternative, and nesting must not trip the outer `&&`.
+    for good in ["{}", "[]", "{\"a\": 1}", "[[1], {\"b\": []}]"] {
+        assert!(json::Parser::parse(good).is_ok(), "should still parse {good:?}");
+    }
+}
+
+#[test]
+fn an_unforced_failure_still_backtracks_to_a_generic_error() {
+    // The boundary of what `&&` buys here. A bare `{` never reaches the forced item: the
+    // first alternative fails on `}`, the second fails inside `member+`, and both are
+    // ordinary soft failures. Catching this needs either a third alternative written
+    // solely to fail (`'{' &&'}'`) or milestone 9's `invalid_*` pass.
+    assert_eq!(json_error("{").msg, "syntax error");
+}
+
 #[test]
 fn expr_parses_arithmetic() {
     for src in ["1", "1 + 2", "a * (b - 3)", "-x", "2 ** 3 ** 4", "f(1, 2, 3)", "g()"] {
@@ -158,7 +200,6 @@ fn unsupported_constructs_fail_at_codegen_not_at_parse() {
     // Milestone 1 parses the full surface; the backend is what draws the line.
     for (src, expected) in [
         ("start: 'a' ~ 'b'\n", "cut operator"),
-        ("start: &&'a'\n", "forced items"),
         ("start: INDENT 'a'\n", "unknown token type"),
     ] {
         assert!(pegen::compile(src).is_ok(), "{src:?} should still parse");

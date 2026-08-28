@@ -17,13 +17,17 @@ value[Value]:
     | 'false' { Bool(value: false) }
     | 'null' { Null() }
 
+# The closing delimiters are forced (`&&`). Once a `{` and at least one member have
+# matched, no other rule in the grammar can explain the input, so backtracking would
+# discard the position that matters and report a generic failure at the start of the
+# document. `&&` commits instead, and the error names what was expected.
 object[Value]:
     | '{' '}' { Object(members: []) }
-    | '{' a=','.member+ '}' { Object(members: a) }
+    | '{' a=','.member+ &&'}' { Object(members: a) }
 
 member[Member]:
     | k=STRING ':' v=value { Member(key: k.value, value: v) }
 
 array[Value]:
     | '[' ']' { Array(items: []) }
-    | '[' a=','.value+ ']' { Array(items: a) }
+    | '[' a=','.value+ &&']' { Array(items: a) }

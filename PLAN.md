@@ -2,7 +2,7 @@
 
 **Status:** milestones 1 and 2 complete — grammar-file front end, desugarer, flat IR, and
 a concrete Rust backend whose generated parsers are compiled and run by the test suite.
-51 tests, clean under `--features trace`. Milestone 3 (declarative tokeniser) is next.
+55 tests, clean under `--features trace`. Milestone 3 (declarative tokeniser) is next.
 
 **Goal.** A generator written in Rust that reads one grammar file and emits a working
 parser — tokenizer, parser, and AST types — for any of several target languages.
@@ -542,13 +542,28 @@ hardcoded decisions are exactly the ones milestone 3 must move into the grammar 
 visibly that a leading `-` is always an operator, which is right for `expr.peg` (`a - 1`)
 and wrong for JSON (`-1.5`).
 
+**`&&` (forced items) came forward too, and it was nearly free.** The hard-error channel
+existed for it already, so implementing it was one codegen arm plus one runtime
+constructor. `json.peg` now writes `'{' a=','.member+ &&'}'`, and an unterminated object
+reports `expected '}', found end of input` at the right byte instead of a generic failure
+at the start of the document.
+
+What it does *not* do is worth stating, because it marks the line M9 has to cross. A bare
+`{` never reaches the forced item — the first alternative fails on `}`, the second fails
+inside `member+`, and both are ordinary soft failures. `&&` can only fire on a path the
+parser actually walks far enough to commit on. Catching the rest means alternatives
+written solely to fail, which is precisely what CPython's 70 `invalid_*` rules are and why
+§6.2 gives them a two-pass driver rather than treating them as ordinary rules.
+
 ### 9.6 Explicitly out of scope for M1–M2
 
 Deferred, with the milestone that owns them: the declarative tokeniser (M3 — M2 hand-writes
 a tokeniser for the toy grammar), the action DSL and AST declarations (M4), left recursion
 and memoisation (M5), the backend trait (M6 — the Rust backend stays concrete until a
-second backend exists, per §8), `~` / `&&` / `(memo)` semantics (parsed at M1, implemented
+second backend exists, per §8), `~` and `(memo)` semantics (parsed at M1, implemented
 later).
+
+`&&` was in that list and came forward into M2 — see §9.5.
 
 ---
 

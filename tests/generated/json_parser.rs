@@ -183,11 +183,13 @@ impl Parser {
         }
         self.s.reset(_mark);
 
-        // '{' a=_gather_2 '}'
+        // '{' a=_gather_2 &&'}'
         'alt1: {
             let Some(v0) = self.s.expect_literal("{") else { break 'alt1; };
             let Some(v1) = self.r__gather_2()? else { break 'alt1; };
-            let Some(v2) = self.s.expect_literal("}") else { break 'alt1; };
+            let Some(v2) = self.s.expect_literal("}") else {
+                return Err(self.s.forced_error("'}'"));
+            };
             let _children: Vec<Node> = vec![v0, v1, v2];
             return Ok(Some(Node::rule("object", _children)));
         }
@@ -262,11 +264,13 @@ impl Parser {
         }
         self.s.reset(_mark);
 
-        // '[' a=_gather_4 ']'
+        // '[' a=_gather_4 &&']'
         'alt1: {
             let Some(v0) = self.s.expect_literal("[") else { break 'alt1; };
             let Some(v1) = self.r__gather_4()? else { break 'alt1; };
-            let Some(v2) = self.s.expect_literal("]") else { break 'alt1; };
+            let Some(v2) = self.s.expect_literal("]") else {
+                return Err(self.s.forced_error("']'"));
+            };
             let _children: Vec<Node> = vec![v0, v1, v2];
             return Ok(Some(Node::rule("array", _children)));
         }

@@ -105,8 +105,7 @@ impl fmt::Debug for Node {
 /// propagates hard failures automatically — CPython needs an explicit
 /// `if (p->error_indicator)` check at the top of every alternative because C cannot.
 ///
-/// Nothing raises one yet; `&&` (forced) and milestone 9's diagnostics will. The channel
-/// exists now so that adding them does not mean re-plumbing every signature.
+/// Raised by forced items (`&&e`), and later by milestone 9's diagnostics.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParseError {
     pub msg: String,
@@ -188,6 +187,27 @@ impl ParserState {
     /// Position of the cursor in bytes, for error reporting.
     pub fn byte_pos(&self) -> usize {
         self.peek().start
+    }
+
+    /// The hard failure a forced item (`&&e`) raises when `e` does not match.
+    ///
+    /// `&&` is the grammar author saying "past this point the alternative is committed":
+    /// once `'{' member+` has matched, nothing else in the grammar starts that way, so
+    /// backtracking would throw away the one position that explains the failure and
+    /// report a generic error at the top of the document instead. `expected` is the
+    /// grammar's own rendering of the item, so the message stays accurate for free when
+    /// the grammar changes.
+    pub fn forced_error(&self, expected: &str) -> ParseError {
+        let t = self.peek();
+        let found = if t.kind == TokenKind::EndMarker {
+            "end of input".to_string()
+        } else {
+            format!("`{}`", t.text)
+        };
+        ParseError {
+            msg: format!("expected {expected}, found {found}"),
+            pos: self.byte_pos(),
+        }
     }
 
     #[cfg(feature = "trace")]

@@ -345,12 +345,21 @@ impl {name} {{
                     )
                     .note("parsed since milestone 1; codegen lands in a later milestone"));
                 }
-                ItemKind::Forced(_) => {
-                    return Err(Diagnostic::new(
-                        item.span,
-                        "forced items `&&` are not implemented by the Rust backend yet",
-                    )
-                    .note("parsed since milestone 1; codegen lands in a later milestone"));
+                // `&&e` matches like a plain item but does not backtrack: failing it
+                // returns through the hard-error channel instead of breaking to the next
+                // alternative, so the diagnostic keeps the position where the grammar
+                // stopped agreeing with the input.
+                ItemKind::Forced(inner) => {
+                    let m = self.matcher(inner, rule)?;
+                    let expected = quote(&self.describe_kind(inner));
+                    let _ = writeln!(
+                        self.out,
+                        "{pad}let Some({var}) = {} else {{\
+                         \n{pad}    return Err(self.s.forced_error({expected}));\
+                         \n{pad}}};",
+                        m.call()
+                    );
+                    bound.push(Bound { var, optional: false });
                 }
 
                 ItemKind::Lookahead { positive, inner } => {
