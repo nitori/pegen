@@ -1,9 +1,11 @@
 # pegen — a language-agnostic PEG parser generator
 
-**Status:** milestones 1, 2 and 5 complete — grammar-file front end, desugarer, flat IR,
-a concrete Rust backend whose generated parsers are compiled and run by the test suite,
-and direct left recursion via seed-and-grow with an opt-in memo cache. 64 tests.
-Milestone 3 (declarative tokeniser) is next.
+**Status:** milestones 1, 2, 3 and 5 complete — grammar-file front end, desugarer, flat
+IR, a concrete Rust backend whose generated parsers are compiled and run by the test
+suite, direct left recursion via seed-and-grow with an opt-in memo cache, and a
+declarative tokeniser driven by the grammar's own `tokens { … }` block, with token
+patterns compiled to DFA tables. 90 tests, and generated parsers have no dependencies.
+Milestone 4 (action DSL + AST declarations) is next.
 
 **Goal.** A generator written in Rust that reads one grammar file and emits a working
 parser — tokenizer, parser, and AST types — for any of several target languages.
@@ -149,6 +151,52 @@ Keywords need first-class support, because they are a token/grammar *interaction
 regex: a keyword is a `NAME` that is reserved, and a **soft keyword** is a `NAME` matched
 contextually. `python.gram` marks the distinction by quote style — `'if'` hard,
 `"type"` soft — and it is painful to retrofit, so build it in from the start.
+
+#### As built at M3
+
+`/re/flags` or `@re@flags`; the second delimiter exists so a pattern full of slashes
+needs no escaping. Flags are `i s x` — no `m`, since it only changes what `^` and `$`
+mean and those are rejected. `skip` is the reserved name for what is discarded.
+
+Matching is **ordered first-match**, not longest-match — the same discipline as the
+parser's alternatives, and deterministic for the same reason. At each position: `skip`
+patterns, then the grammar's punctuation literals longest-first, then declared patterns
+in declaration order. The consequence is that declaration order is semantic: `INT` before
+`FLOAT` takes the `1` of `1.5` and leaves `.5`.
+
+A grammar that declares no block gets a built-in `NAME`/`NUMBER`/`STRING` set, so
+grammars written before the block existed still generate. `ENDMARKER` is synthesised and
+never declared.
+
+#### Patterns are validated for everyone, compiled only where needed
+
+Two separate jobs, and conflating them would have been a mistake.
+
+**Validation runs for every target.** `src/regex/parse.rs` defines the portable subset —
+the syntax a pattern may use if it is to mean the same thing in every engine — and the
+front end checks every pattern against it during desugaring, before any backend is
+chosen. This is what lets a Python backend hand the pattern source straight to `re`, and a
+JavaScript one to `RegExp`, without a grammar quietly meaning something else there.
+
+**Compilation to a DFA is a property of the target, not the pipeline.** Rust has no regex
+in its standard library and C has none at all, so those backends compile patterns to
+transition tables at generation time and walk them with a forty-line loop. A target whose
+standard library already ships an engine should not do this: emitting a DFA to Python
+would be reimplementing `re` for no reason. `src/regex/compile.rs` is therefore a service
+backends may call, not a stage they must pass through.
+
+Both halves lean on the `regex` crate's own components — `regex-syntax` to parse and
+`regex-automata` to build the automaton — as **generator-only** dependencies. Nothing
+they produce reaches a generated parser, which receives a table and walks it in twenty
+lines. What pegen owns is the subset check and the table extraction, which is where the
+project's own decisions actually live.
+
+The subset is "anything `regex-syntax` parses, minus a short list": backreferences and
+look-around (not regular — `regex-syntax` refuses them itself), anchors and `\b` (a token
+pattern always matches at the cursor, so they have nothing to say), lazy quantifiers (a
+matching *strategy* rather than a language), `(a*)*` (harmless to a DFA, catastrophic in
+a backtracking engine a target might use), and repeat counts above 256. None is needed to
+describe a token.
 
 ### Axis B — structural modes (small closed set, implemented per target)
 
@@ -630,7 +678,7 @@ semantics (parsed at M1, implemented later).
 |---|---|---|
 | 1 | ✅ Grammar-file parser (full PEP 617 surface) + desugarer + flat IR | the front end |
 | 2 | ✅ Rust backend — **concrete, no trait** — generic `Node` tree, actions ignored | end-to-end codegen |
-| 3 | Declarative tokeniser (Axis A) + Rust runtime | tokens are data |
+| 3 | ✅ Declarative tokeniser (Axis A) + Rust runtime | tokens are data |
 | 4 | Action DSL + AST declarations + checking | the core bet |
 | 5 | ✅ Left recursion (direct) + selective memo | series parity |
 | 6 | Second backend + **extract the trait** + differential harness | language-agnosticism |
@@ -659,6 +707,19 @@ against.
   to be honest about `identifier` vs `string` vs `constant`.
 - **Do externs get a portable default?** For a handful (`flatten`, projection) the answer
   is clearly yes — they should be builtins. Where exactly is the line?
+- ~~**What regex syntax is portable?**~~ — *decided, see §3:* the subset is whatever
+  `src/regex/parse.rs` accepts, checked for every target during desugaring. Remaining
+  sub-question: whether any real target's engine rejects something in the subset. The
+  answer is only findable by writing a second backend, and the differential harness (§7)
+  is where it would show up.
+- **`\d \w \s` and `i` are Unicode, which matches Python but not JavaScript.** Since the
+  front end is `regex-syntax`, these resolve exactly as the `regex` crate resolves them —
+  Unicode-aware — and the DFA is over scalar ranges, so Unicode matching costs nothing.
+  Python's `re` agrees; JavaScript makes `\d \w` ASCII-only, so `\w+` would lex `café` as
+  five characters here and three there. The fix is not to pick a definition: a backend
+  that emits pattern *source* should re-render it from the parsed AST, where the shorthand
+  is already an explicit range list, so it never reaches the target engine at all. Worth
+  doing when a source-emitting backend exists, not before.
 - **Unicode in the tokeniser.** Identifier classes are `XID_Start`/`XID_Continue` in
   Python but ASCII in C. Per-target Unicode tables are heavy; is a declared character
   class vocabulary enough?
