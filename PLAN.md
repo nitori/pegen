@@ -1,8 +1,9 @@
 # pegen — a language-agnostic PEG parser generator
 
-**Status:** milestones 1 and 2 complete — grammar-file front end, desugarer, flat IR, and
-a concrete Rust backend whose generated parsers are compiled and run by the test suite.
-57 tests, clean under `--features trace`. Milestone 3 (declarative tokeniser) is next.
+**Status:** milestones 1, 2 and 5 complete — grammar-file front end, desugarer, flat IR,
+a concrete Rust backend whose generated parsers are compiled and run by the test suite,
+and direct left recursion via seed-and-grow with an opt-in memo cache. 64 tests.
+Milestone 3 (declarative tokeniser) is next.
 
 **Goal.** A generator written in Rust that reads one grammar file and emits a working
 parser — tokenizer, parser, and AST types — for any of several target languages.
@@ -106,6 +107,15 @@ Two artifacts per target language:
    and the `lookahead()`/`loop()`/`separated()` helpers. Small and written once per
    target. This is unavoidable, so keep it *thin* and put all the complexity in
    generated code.
+
+   Refined at milestone 5: "thin" means *free of target-specific policy*, not literally
+   small. Trace, memo and seed-and-grow are byte-identical for every rule in a target, so
+   emitting them per rule is duplication, not expressiveness — the Rust runtime exposes
+   them as decorators taking the raw rule as a `fn` pointer, and generated wrappers are
+   one line. That is the blog series' Python decorator without a macro, and it removed
+   a third of the generated code. The test is whether a *new target* has to reimplement
+   the logic (then it belongs in generated code) or merely re-express it once (then it
+   belongs in the runtime).
 
 ---
 
@@ -235,6 +245,30 @@ Two ways out, and the grammar author should be able to choose:
 
 ## 5. AST definitions
 
+### Node representation: an arena — decided at M5, implemented at M4
+
+**Decided.** Nodes live in an arena owned by the parser state, and a node handle is a
+small `Copy` integer index. Children are indices, not owned values and not `Rc`.
+
+The forcing constraint is memoisation. The memo has to store a result and hand it back on
+every hit, so both directions must be O(1). Today `Node` is an owned tree and both
+`memo_put` and `memo_get` deep-clone it, which makes seed-and-grow O(n²) — and hits are
+*more* frequent than writes, since every recursive call in the grow loop is a hit.
+
+`Rc<Node>` fixes that but only in Rust, and it has to go all the way down (a tree with
+owned children still deep-clones below the memo boundary), so it trades one allocation
+per rule node for one per node plus a refcount header, and scatters what is currently
+contiguous. §8's memory axis has three columns — ownership/`Box`, GC, manual/arena — and
+an index is the only representation that works in all of them. A C backend needs the
+arena regardless; choosing it now means one representation instead of two.
+
+**Not implemented yet, deliberately.** M4 replaces the generic `Node` with typed AST
+nodes anyway, so building the arena now means building it twice. The decision is recorded
+here so the declarations below are designed against handles from the start rather than
+retrofitted. At current grammar sizes the O(n²) is invisible.
+
+### Declaring the types
+
 **Declare them; do not infer them.** Inference from actions is superficially attractive
 and wrong: a typo in a node name silently invents a node type, field cardinality
 (single / list / optional) is not recoverable from constructor calls alone, and the AST
@@ -346,6 +380,18 @@ down into shared code so the trait stays thin:
 | **Backend trait** | **per target** | rendering that IR as surface syntax; AST type declarations; reserved-word escaping |
 | Runtime library | per target | `Tokenizer` (mark/reset/peek), memo cache, `lookahead()`/`loop()`/`separated()` |
 
+### Optional: a second Rust backend built on macros
+
+`rust` emits plain functions on purpose — the generated file says what it does, which is
+why it is worth committing to the repo. A `rust-macro` variant using a `#[memoize]`-style
+attribute would suit people who do not care to read the output, and it costs them a
+proc-macro dependency.
+
+Worth doing *only after* the trait exists, because it is the cheapest real test of
+whether the trait actually abstracts over surface syntax: two backends, one target
+language, radically different output. If `rust-macro` cannot be written against the
+trait, the trait is modelling Rust rather than parsing. Strictly optional.
+
 ### Keep the IR parser-domain, not general-purpose
 
 The naive trait exposes `emit_if`, `emit_let`, `emit_return` — general control flow. That
@@ -382,6 +428,9 @@ matter, and they are the ones that break naive abstractions:
 | Axis | Rust | Python | C |
 |---|---|---|---|
 | Memory | ownership, `Box` | GC | manual / arena |
+
+Node storage is settled ahead of this: an arena with integer handles, which is the one
+representation that survives all three columns. See §5.
 | Failure | `Option` / `Result` | truthiness, exceptions | `NULL` + explicit propagation |
 | Types | static, explicit | dynamic | static, manual |
 
@@ -514,11 +563,15 @@ alternative block — hundreds of hand-emitted checks — precisely because C ca
 propagate the second channel automatically. In Rust, `?` does it for free and makes the
 omission unrepresentable.
 
-**Tracing is emitted from M2, behind a feature flag.**
-`#[cfg(feature = "trace")]`-gated `trace_enter` / `trace_ok` / `trace_fail` calls per
-alternative, mirroring CPython's `D(...)`. Zero cost when disabled. It is the
-prerequisite for the Part 4 visualisation and for debugging generated parsers at all,
-and retrofitting it means touching every codegen path a second time.
+**Tracing is emitted from M2, behind a generator flag.**
+`pegen gen-rust --trace` emits the wrappers; without it they are absent entirely, not
+compiled out. Originally a cargo feature, changed at M5: `cfg`/features are a Rust
+mechanism, and every other target would need its own equivalent, whereas a generator flag
+is the same switch everywhere. It also keeps the default output at one function per rule
+— a rule only splits into `X`/`X_body` when something genuinely wraps it, which makes the
+split a signal that the rule is memoised. Tracing is the prerequisite for the Part 4
+visualisation and for debugging generated parsers at all, and retrofitting it means
+touching every codegen path a second time.
 
 ### 9.5 What milestone 2 changed about the plan
 
@@ -527,12 +580,12 @@ Two things surfaced during implementation that move work earlier than scheduled.
 **Left-recursion *detection* had to land in milestone 2, not 5.** `calc.peg` is
 left-recursive, and a generated parser for it recurses at the same input position and
 overflows the stack. Emitting that is not an acceptable intermediate state, so the
-backend now refuses it with a diagnostic pointing at milestone 5. Note the asymmetry:
-the *implementation* may handle only direct left recursion, but **detection must be
-complete or the rejection is unsound** — so it covers indirect recursion (`a: b …` /
-`b: a …`) and recursion behind a nullable prefix (`a: b? a`), which needs a nullability
-fixpoint over the whole grammar. That analysis is in `ir::analysis` and milestone 5
-inherits it.
+backend refused it until the implementation arrived. Note the asymmetry: the
+*implementation* handles only direct left recursion, but **detection must be complete or
+the rejection is unsound** — so it covers indirect recursion (`a: b …` / `b: a …`) and
+recursion behind a nullable prefix (`a: b? a`), which needs a nullability fixpoint over
+the whole grammar. That analysis is in `ir::analysis`; milestone 5 added the direct /
+indirect split on top of it, and indirect cycles are still refused.
 
 **The tokeniser needs the grammar's literal set.** `power: atom ['**' factor]` failed
 because a hand-written tokeniser emitting single-character operators turns `**` into two
@@ -563,10 +616,9 @@ written solely to fail, which is precisely what CPython's 70 `invalid_*` rules a
 ### 9.6 Explicitly out of scope for M1–M2
 
 Deferred, with the milestone that owns them: the declarative tokeniser (M3 — M2 hand-writes
-a tokeniser for the toy grammar), the action DSL and AST declarations (M4), left recursion
-and memoisation (M5), the backend trait (M6 — the Rust backend stays concrete until a
-second backend exists, per §8), `~` and `(memo)` semantics (parsed at M1, implemented
-later).
+a tokeniser for the toy grammar), the action DSL and AST declarations (M4), the backend
+trait (M6 — the Rust backend stays concrete until a second backend exists, per §8), `~`
+semantics (parsed at M1, implemented later).
 
 `&&` was in that list and came forward into M2 — see §9.5.
 
@@ -580,7 +632,7 @@ later).
 | 2 | ✅ Rust backend — **concrete, no trait** — generic `Node` tree, actions ignored | end-to-end codegen |
 | 3 | Declarative tokeniser (Axis A) + Rust runtime | tokens are data |
 | 4 | Action DSL + AST declarations + checking | the core bet |
-| 5 | Left recursion (direct) + selective memo | series parity |
+| 5 | ✅ Left recursion (direct) + selective memo | series parity |
 | 6 | Second backend + **extract the trait** + differential harness | language-agnosticism |
 | 7 | Layout / brackets / mode-stack (Axis B) | Python-class languages |
 | 8 | Self-hosting: the grammar-file parser is generated by pegen | the Part 7 milestone |
