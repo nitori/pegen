@@ -1,0 +1,3 @@
+# Generated parsers are committed on purpose (see tests/generated/README.md), but they
+# are output, not source: collapse them in diffs and keep them out of language stats.
+tests/generated/*.rs linguist-generated=true -diff

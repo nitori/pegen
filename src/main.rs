@@ -13,6 +13,7 @@ usage:
     pegen dump-cst <grammar.peg>   print the surface syntax tree
     pegen dump-ir <grammar.peg>    print the flat, desugared IR
     pegen stats <grammar.peg>      summarise rule and alternative counts
+    pegen gen-rust <grammar.peg>   generate a Rust parser on stdout
 ";
 
 fn main() -> ExitCode {
@@ -72,6 +73,11 @@ fn run(cmd: &str, path: &str, source: &str) -> Result<String, String> {
         "stats" => {
             let ir = pegen::compile(source).map_err(render)?;
             Ok(stats(&ir))
+        }
+
+        "gen-rust" => {
+            let opts = pegen::backend::rust::Options::default();
+            pegen::generate_rust(source, &opts).map_err(render)
         }
 
         other => Err(format!("error: unknown command `{other}`\n\n{USAGE}")),

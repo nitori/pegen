@@ -1,0 +1,334 @@
+//! Runtime support for generated Rust parsers.
+//!
+//! This is the hand-written half of the Rust backend (see `PLAN.md` §8): generated code
+//! is fat and target-specific, while this stays thin and is written once. Keeping it
+//! small is what makes adding a target cheap, so anything that starts accumulating here
+//! should probably be emitted into generated code instead.
+//!
+//! Milestone 2 scope: enough to run a generated parser that produces a generic [`Node`]
+//! tree. Memoisation (milestone 5) and the declarative tokeniser (milestone 3) will land
+//! here later.
+
+use std::fmt;
+
+// ---- tokens -----------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TokenKind {
+    Name,
+    Number,
+    String,
+    Op,
+    EndMarker,
+}
+
+impl TokenKind {
+    /// Map a grammar-level token name (`NAME`, `NUMBER`, …) to a kind.
+    ///
+    /// The generator calls this at build time, so a grammar referring to a token this
+    /// tokeniser cannot produce — `INDENT`, say — fails at generation rather than
+    /// silently never matching.
+    pub fn from_grammar_name(name: &str) -> Option<TokenKind> {
+        Some(match name {
+            "NAME" => TokenKind::Name,
+            "NUMBER" => TokenKind::Number,
+            "STRING" => TokenKind::String,
+            "OP" => TokenKind::Op,
+            "ENDMARKER" => TokenKind::EndMarker,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Token {
+    pub kind: TokenKind,
+    pub text: String,
+    /// Byte offsets into the source.
+    pub start: usize,
+    pub end: usize,
+}
+
+impl fmt::Debug for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}({})", self.kind, self.text)
+    }
+}
+
+// ---- parse tree -------------------------------------------------------------
+
+/// A generic parse tree.
+///
+/// Milestone 2 ignores grammar actions entirely, so every rule produces the same shape.
+/// Milestone 4 replaces this with typed AST nodes built by the action DSL.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Node {
+    Rule { name: &'static str, children: Vec<Node> },
+    Token(Token),
+}
+
+impl Node {
+    pub fn rule(name: &'static str, children: Vec<Node>) -> Node {
+        Node::Rule { name, children }
+    }
+
+    /// Render as an S-expression, which is compact enough to assert on in tests.
+    pub fn sexp(&self) -> String {
+        match self {
+            // ENDMARKER carries no text; name it so the tree stays readable.
+            Node::Token(t) if t.text.is_empty() => format!("<{:?}>", t.kind),
+            Node::Token(t) => t.text.clone(),
+            Node::Rule { name, children } => {
+                if children.is_empty() {
+                    format!("({name})")
+                } else {
+                    let inner: Vec<String> = children.iter().map(|c| c.sexp()).collect();
+                    format!("({name} {})", inner.join(" "))
+                }
+            }
+        }
+    }
+}
+
+impl fmt::Debug for Node {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.sexp())
+    }
+}
+
+// ---- errors -----------------------------------------------------------------
+
+/// A hard failure: the parse cannot continue.
+///
+/// Distinct from `Ok(None)`, which means "this alternative did not match, backtrack and
+/// try the next". Generated parsers return `Result<Option<Node>, ParseError>` so that `?`
+/// propagates hard failures automatically — CPython needs an explicit
+/// `if (p->error_indicator)` check at the top of every alternative because C cannot.
+///
+/// Nothing raises one yet; `&&` (forced) and milestone 9's diagnostics will. The channel
+/// exists now so that adding them does not mean re-plumbing every signature.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParseError {
+    pub msg: String,
+    pub pos: usize,
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} at byte {}", self.msg, self.pos)
+    }
+}
+
+impl std::error::Error for ParseError {}
+
+pub type PResult = Result<Option<Node>, ParseError>;
+
+// ---- parser state -----------------------------------------------------------
+
+/// The token buffer and cursor, plus the primitive matchers generated code calls.
+pub struct ParserState {
+    tokens: Vec<Token>,
+    pos: usize,
+    /// Nesting depth, used only for indenting trace output.
+    pub level: usize,
+}
+
+impl ParserState {
+    pub fn new(tokens: Vec<Token>) -> Self {
+        ParserState { tokens, pos: 0, level: 0 }
+    }
+
+    pub fn mark(&self) -> usize {
+        self.pos
+    }
+
+    pub fn reset(&mut self, pos: usize) {
+        self.pos = pos;
+    }
+
+    pub fn peek(&self) -> &Token {
+        // `tokenize` always appends an EndMarker, so this never runs off the end.
+        &self.tokens[self.pos.min(self.tokens.len() - 1)]
+    }
+
+    fn advance(&mut self) -> Node {
+        let t = self.peek().clone();
+        if self.pos < self.tokens.len() - 1 {
+            self.pos += 1;
+        }
+        Node::Token(t)
+    }
+
+    /// Match a token by kind, e.g. `NAME`.
+    pub fn expect_kind(&mut self, kind: TokenKind) -> Option<Node> {
+        if self.peek().kind == kind { Some(self.advance()) } else { None }
+    }
+
+    /// Match a hard keyword or punctuation written `'if'` or `'+'` in the grammar.
+    pub fn expect_literal(&mut self, text: &str) -> Option<Node> {
+        let t = self.peek();
+        if t.kind != TokenKind::EndMarker && t.text == text {
+            Some(self.advance())
+        } else {
+            None
+        }
+    }
+
+    /// Match a soft keyword, written `"type"` — an identifier matched contextually
+    /// rather than reserved.
+    pub fn expect_soft_keyword(&mut self, text: &str) -> Option<Node> {
+        let t = self.peek();
+        if t.kind == TokenKind::Name && t.text == text {
+            Some(self.advance())
+        } else {
+            None
+        }
+    }
+
+    /// Position of the cursor in bytes, for error reporting.
+    pub fn byte_pos(&self) -> usize {
+        self.peek().start
+    }
+
+    #[cfg(feature = "trace")]
+    pub fn trace(&self, marker: char, rule: &str, alt: usize, detail: &str) {
+        eprintln!(
+            "{:width$}{marker} {rule}[{alt}] {detail}",
+            "",
+            width = self.level * 2
+        );
+    }
+}
+
+// ---- tokeniser --------------------------------------------------------------
+
+/// A small hand-written tokeniser, sufficient for the milestone 2 example grammars.
+///
+/// `literals` is the set of punctuation literals the grammar mentions, longest first, so
+/// that `**` is one token rather than two `*`. The generator collects it from the grammar
+/// and emits it alongside the parser — without that the tokeniser would need a hardcoded
+/// operator table, and would be wrong for any language whose operators differ.
+///
+/// That is a small preview of milestone 3, which moves the whole token definition into
+/// the grammar file. The rest of this function shows why that milestone is needed: a
+/// leading `-` is always an operator and never part of a number, which is right for
+/// `expr.peg` (`a - 1`) and wrong for JSON (`-1.5`). Which of those a grammar wants is
+/// exactly the kind of decision that belongs in the grammar rather than in the generator.
+pub fn tokenize(source: &str, literals: &[&str]) -> Result<Vec<Token>, ParseError> {
+    let chars: Vec<(usize, char)> = source.char_indices().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+
+    let at = |i: usize| chars.get(i).map(|(_, c)| *c);
+    let off = |i: usize| {
+        chars.get(i).map(|(o, _)| *o).unwrap_or(source.len())
+    };
+
+    while i < chars.len() {
+        let c = chars[i].1;
+
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+
+        let start = off(i);
+
+        if c.is_alphabetic() || c == '_' {
+            while at(i).is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                i += 1;
+            }
+            out.push(Token {
+                kind: TokenKind::Name,
+                text: source[start..off(i)].to_string(),
+                start,
+                end: off(i),
+            });
+            continue;
+        }
+
+        if c.is_ascii_digit() {
+            while at(i).is_some_and(|c| c.is_ascii_digit()) {
+                i += 1;
+            }
+            if at(i) == Some('.') && at(i + 1).is_some_and(|c| c.is_ascii_digit()) {
+                i += 1;
+                while at(i).is_some_and(|c| c.is_ascii_digit()) {
+                    i += 1;
+                }
+            }
+            if matches!(at(i), Some('e') | Some('E')) {
+                let save = i;
+                i += 1;
+                if matches!(at(i), Some('+') | Some('-')) {
+                    i += 1;
+                }
+                if at(i).is_some_and(|c| c.is_ascii_digit()) {
+                    while at(i).is_some_and(|c| c.is_ascii_digit()) {
+                        i += 1;
+                    }
+                } else {
+                    i = save;
+                }
+            }
+            out.push(Token {
+                kind: TokenKind::Number,
+                text: source[start..off(i)].to_string(),
+                start,
+                end: off(i),
+            });
+            continue;
+        }
+
+        if c == '"' {
+            i += 1;
+            loop {
+                match at(i) {
+                    None => {
+                        return Err(ParseError {
+                            msg: "unterminated string".into(),
+                            pos: start,
+                        });
+                    }
+                    Some('\\') => i += 2,
+                    Some('"') => {
+                        i += 1;
+                        break;
+                    }
+                    Some(_) => i += 1,
+                }
+            }
+            out.push(Token {
+                kind: TokenKind::String,
+                text: source[start..off(i)].to_string(),
+                start,
+                end: off(i),
+            });
+            continue;
+        }
+
+        // Longest-match against the grammar's punctuation, falling back to one character.
+        let rest = &source[start..];
+        let width = literals
+            .iter()
+            .find(|lit| rest.starts_with(**lit))
+            .map(|lit| lit.chars().count())
+            .unwrap_or(1);
+        i += width;
+
+        out.push(Token {
+            kind: TokenKind::Op,
+            text: source[start..off(i)].to_string(),
+            start,
+            end: off(i),
+        });
+    }
+
+    out.push(Token {
+        kind: TokenKind::EndMarker,
+        text: String::new(),
+        start: source.len(),
+        end: source.len(),
+    });
+    Ok(out)
+}

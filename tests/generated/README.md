@@ -1,0 +1,35 @@
+# Generated parsers — committed on purpose
+
+These files are produced by `pegen gen-rust`. They are checked in rather than gitignored,
+for two reasons.
+
+**The tests would not compile without them.** `tests/codegen.rs` uses `include!` so that
+rustc compiles the generated code and the tests actually *run* it — a golden-file
+comparison alone would prove only that the generator is self-consistent, not that its
+output works. `include!` needs the file to exist at compile time, so a fresh clone with
+these gitignored fails with `couldn't read tests/generated/json_parser.rs`.
+
+**For a code generator, generated output is the reviewable artifact.** The diff on these
+files is what shows the effect of an emitter change. CPython commits its 39,628-line
+`Parser/parser.c` for the same reason.
+
+They cannot go stale: `regenerating_is_byte_identical` in `tests/codegen.rs` regenerates
+from the grammar and asserts the result matches byte for byte.
+
+To refresh after changing the emitter or a grammar:
+
+```sh
+cargo run -- gen-rust grammar/json.peg > tests/generated/json_parser.rs
+cargo run -- gen-rust grammar/expr.peg > tests/generated/expr_parser.rs
+```
+
+`.gitattributes` marks them `linguist-generated -diff`, so they collapse in review and do
+not skew language statistics.
+
+## If they should leave the repo later
+
+The alternative is to generate into `OUT_DIR` from a `build.rs`. That does not work while
+the generator and its tests live in one package — a `build.rs` cannot use the crate it is
+building — so it would mean splitting into `pegen-core` (the library) and a separate test
+package whose `build.rs` depends on it. Worth doing if the generated files become a
+review burden; not worth it yet.

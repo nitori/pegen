@@ -1,0 +1,33 @@
+# An expression grammar written without left recursion.
+#
+# This is `calc.peg` rewritten the way pgen forces you to write it, using repetition
+# instead of `expr: expr '+' term`. It parses the same language, but the tree shape no
+# longer expresses that the operators are left-binding — which is exactly the complaint
+# that opens part 1 of the blog series, and the reason milestone 5 exists.
+#
+# Until then this is the grammar the Rust backend can actually run, so it doubles as the
+# milestone 2 exercise for groups, alternation inside groups, `*`, optionals and gathers.
+
+start: expression ENDMARKER
+
+expression: term (add_op term)*
+
+add_op: '+' | '-'
+
+term: factor (mul_op factor)*
+
+mul_op: '*' | '/'
+
+factor:
+    | '-' factor
+    | power
+
+power: atom ['**' factor]
+
+atom:
+    | NAME '(' [args] ')'
+    | NAME
+    | NUMBER
+    | '(' expression ')'
+
+args: ','.expression+

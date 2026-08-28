@@ -1,7 +1,8 @@
 # pegen — a language-agnostic PEG parser generator
 
-**Status:** milestone 1 complete — grammar-file front end, desugarer and flat IR, with
-37 tests. Milestone 2 (Rust backend) is next.
+**Status:** milestones 1 and 2 complete — grammar-file front end, desugarer, flat IR, and
+a concrete Rust backend whose generated parsers are compiled and run by the test suite.
+51 tests, clean under `--features trace`. Milestone 3 (declarative tokeniser) is next.
 
 **Goal.** A generator written in Rust that reads one grammar file and emits a working
 parser — tokenizer, parser, and AST types — for any of several target languages.
@@ -514,7 +515,34 @@ alternative, mirroring CPython's `D(...)`. Zero cost when disabled. It is the
 prerequisite for the Part 4 visualisation and for debugging generated parsers at all,
 and retrofitting it means touching every codegen path a second time.
 
-### 9.5 Explicitly out of scope for M1–M2
+### 9.5 What milestone 2 changed about the plan
+
+Two things surfaced during implementation that move work earlier than scheduled.
+
+**Left-recursion *detection* had to land in milestone 2, not 5.** `calc.peg` is
+left-recursive, and a generated parser for it recurses at the same input position and
+overflows the stack. Emitting that is not an acceptable intermediate state, so the
+backend now refuses it with a diagnostic pointing at milestone 5. Note the asymmetry:
+the *implementation* may handle only direct left recursion, but **detection must be
+complete or the rejection is unsound** — so it covers indirect recursion (`a: b …` /
+`b: a …`) and recursion behind a nullable prefix (`a: b? a`), which needs a nullability
+fixpoint over the whole grammar. That analysis is in `ir::analysis` and milestone 5
+inherits it.
+
+**The tokeniser needs the grammar's literal set.** `power: atom ['**' factor]` failed
+because a hand-written tokeniser emitting single-character operators turns `**` into two
+`*`. The fix is not a hardcoded operator table — that would be wrong for the next
+language — but for the generator to collect every punctuation literal the grammar
+mentions, sort longest-first, and emit it alongside the parser. Alphanumeric literals
+(`'true'`) are excluded, since they arrive as identifiers and are matched by text.
+
+That is a preview of §3's Axis A in miniature, and evidence for it: even the toy
+tokeniser could not be written without knowing what the grammar says. The remaining
+hardcoded decisions are exactly the ones milestone 3 must move into the grammar — most
+visibly that a leading `-` is always an operator, which is right for `expr.peg` (`a - 1`)
+and wrong for JSON (`-1.5`).
+
+### 9.6 Explicitly out of scope for M1–M2
 
 Deferred, with the milestone that owns them: the declarative tokeniser (M3 — M2 hand-writes
 a tokeniser for the toy grammar), the action DSL and AST declarations (M4), left recursion
@@ -529,7 +557,7 @@ later).
 | # | Deliverable | Proves |
 |---|---|---|
 | 1 | ✅ Grammar-file parser (full PEP 617 surface) + desugarer + flat IR | the front end |
-| 2 | Rust backend — **concrete, no trait** — generic `Node` tree, actions ignored | end-to-end codegen |
+| 2 | ✅ Rust backend — **concrete, no trait** — generic `Node` tree, actions ignored | end-to-end codegen |
 | 3 | Declarative tokeniser (Axis A) + Rust runtime | tokens are data |
 | 4 | Action DSL + AST declarations + checking | the core bet |
 | 5 | Left recursion (direct) + selective memo | series parity |

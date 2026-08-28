@@ -8,6 +8,7 @@
 //! functions from 277 declared rules; the other 180 are synthetic. A backend that had to
 //! handle nesting would be re-deriving that expansion, once per target language.
 
+pub mod analysis;
 pub mod desugar;
 
 use crate::diag::Span;
