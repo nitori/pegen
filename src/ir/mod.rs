@@ -81,8 +81,10 @@ pub struct Rule {
     /// From the `(error)` flag. Milestone 9 runs these only in the second, error-
     /// reporting pass; ungated they would match during a normal parse.
     pub second_pass_only: bool,
-    /// Computed in milestone 5. Always `false` here.
+    /// Computed by [`analysis::mark_left_recursion`].
     pub left_recursive: bool,
+    /// Reaches itself through another rule. Seed-and-grow does not cover this.
+    pub left_recursive_indirect: bool,
 }
 
 #[derive(Clone, Debug)]

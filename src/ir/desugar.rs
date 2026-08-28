@@ -56,6 +56,7 @@ pub fn desugar(grammar: &cst::Grammar) -> Result<Ir> {
             // Reserved for milestone 9.
             second_pass_only: rule.flags.iter().any(|f| f == "error"),
             left_recursive: false,
+            left_recursive_indirect: false,
         });
     }
 
@@ -139,6 +140,7 @@ impl<'a> Desugar<'a> {
             memo: false,
             second_pass_only: false,
             left_recursive: false,
+            left_recursive_indirect: false,
         });
         self.dedup.insert(key, id);
         id

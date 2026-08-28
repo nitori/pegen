@@ -5,11 +5,6 @@ edition = "2024"
 
 [dependencies]
 
-[features]
-# Emit and compile the tracing calls in generated parsers. Off by default; when off the
-# trace wrappers collapse to a plain delegating call.
-trace = []
-
 [lib]
 name = "pegen"
 path = "src/lib.rs"

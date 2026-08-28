@@ -14,10 +14,15 @@ usage:
     pegen dump-ir <grammar.peg>    print the flat, desugared IR
     pegen stats <grammar.peg>      summarise rule and alternative counts
     pegen gen-rust <grammar.peg>   generate a Rust parser on stdout
+
+options:
+    --trace                        emit tracing calls in the generated parser
 ";
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let all: Vec<String> = std::env::args().skip(1).collect();
+    let trace = all.iter().any(|a| a == "--trace");
+    let args: Vec<&String> = all.iter().filter(|a| !a.starts_with("--")).collect();
     let (cmd, path) = match args.as_slice() {
         [cmd, path] => (cmd.as_str(), path.as_str()),
         _ => {
@@ -34,7 +39,7 @@ fn main() -> ExitCode {
         }
     };
 
-    match run(cmd, path, &source) {
+    match run(cmd, path, &source, trace) {
         Ok(out) => {
             print!("{out}");
             ExitCode::SUCCESS
@@ -46,7 +51,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cmd: &str, path: &str, source: &str) -> Result<String, String> {
+fn run(cmd: &str, path: &str, source: &str, trace: bool) -> Result<String, String> {
     let render = |d: pegen::Diagnostic| d.render(path, source);
 
     match cmd {
@@ -76,7 +81,7 @@ fn run(cmd: &str, path: &str, source: &str) -> Result<String, String> {
         }
 
         "gen-rust" => {
-            let opts = pegen::backend::rust::Options::default();
+            let opts = pegen::backend::rust::Options { trace, ..Default::default() };
             pegen::generate_rust(source, &opts).map_err(render)
         }
 

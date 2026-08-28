@@ -1,25 +1,25 @@
 //! Analyses over the flat IR.
 //!
-//! Currently just left-recursion detection. The seed-and-grow algorithm from part 5 of
-//! the blog series lands in milestone 5; until then the point of detecting it is to
-//! *refuse* — a generated parser that recurses into itself at the same input position
-//! overflows the stack, and `PLAN.md` §6.3 is explicit that a clear generator error beats
-//! a runtime crash.
+//! Currently just left-recursion detection. Seed-and-grow handles the direct case; the
+//! indirect one is out of scope per `PLAN.md` §6.3, so detection must be complete even
+//! though the implementation is not, or the rejection is unsound.
 
 use crate::ir::{Ir, ItemKind, RuleId, RuleKind};
 
-/// Set `Rule::left_recursive` on every rule that can reach itself in leading position.
-///
-/// Detects **indirect and mutual** left recursion, not just the direct `expr: expr '+' …`
-/// case: `a: b …` / `b: a …` is caught too. Milestone 5 may only *implement* the direct
-/// case, but detection has to be complete or the rejection is unsound.
+/// Mark every rule that can reach itself in leading position, and whether it does so
+/// through another rule (`a: b …` / `b: a …`) rather than only directly.
 pub fn mark_left_recursion(ir: &mut Ir) {
     let nullable = nullability(ir);
     let leading: Vec<Vec<RuleId>> =
         (0..ir.rules.len()).map(|i| leading_calls(ir, RuleId(i), &nullable)).collect();
 
     for i in 0..ir.rules.len() {
-        ir.rules[i].left_recursive = reaches_self(RuleId(i), &leading);
+        let me = RuleId(i);
+        let direct = leading[i].contains(&me);
+        // Drop the self-edge: anything still reaching `me` does so via another rule.
+        let indirect = reaches_self(me, &leading, true);
+        ir.rules[i].left_recursive = direct || indirect;
+        ir.rules[i].left_recursive_indirect = indirect;
     }
 }
 
@@ -101,10 +101,16 @@ fn collect_rules(kind: &ItemKind, out: &mut Vec<RuleId>) {
     }
 }
 
-/// Whether `start` is reachable from itself by following leading calls.
-fn reaches_self(start: RuleId, leading: &[Vec<RuleId>]) -> bool {
+/// Whether `start` is reachable from itself by following leading calls. With
+/// `skip_self_edge`, its own direct self-reference is ignored, leaving only indirect
+/// cycles.
+fn reaches_self(start: RuleId, leading: &[Vec<RuleId>], skip_self_edge: bool) -> bool {
     let mut seen = vec![false; leading.len()];
-    let mut stack = leading[start.0].clone();
+    let mut stack: Vec<RuleId> = leading[start.0]
+        .iter()
+        .copied()
+        .filter(|id| !(skip_self_edge && *id == start))
+        .collect();
 
     while let Some(id) = stack.pop() {
         if id == start {

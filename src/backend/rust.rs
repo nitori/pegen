@@ -30,11 +30,18 @@ pub struct Options {
     pub runtime: String,
     /// Name of the generated parser struct.
     pub parser_name: String,
+    /// Emit tracing calls. A generator flag rather than a target build flag, since
+    /// `cfg`/cargo features have no equivalent in most targets.
+    pub trace: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { runtime: "pegen::runtime".into(), parser_name: "Parser".into() }
+        Options {
+            runtime: "pegen::runtime".into(),
+            parser_name: "Parser".into(),
+            trace: false,
+        }
     }
 }
 
@@ -65,21 +72,15 @@ impl Matcher {
 
 impl<'a> Gen<'a> {
     fn run(mut self) -> Result<String> {
-        // Refuse rather than emit a parser that recurses into itself at the same input
-        // position and overflows the stack. Milestone 5 implements seed-and-grow.
-        if let Some(rule) = self.ir.rules.iter().find(|r| r.left_recursive) {
+        // Seed-and-grow covers direct left recursion only; indirect cycles would still
+        // recurse at the same position and overflow the stack.
+        if let Some(rule) = self.ir.rules.iter().find(|r| r.left_recursive_indirect) {
             return Err(Diagnostic::new(
                 rule.span,
-                format!("rule `{}` is left-recursive", rule.name),
+                format!("rule `{}` is indirectly left-recursive", rule.name),
             )
-            .note(
-                "the Rust backend does not handle left recursion yet; it arrives in \
-                 milestone 5",
-            )
-            .note(
-                "until then, rewrite it with repetition — `expr: term ('+' term)*` — \
-                 accepting that the parse tree shape changes",
-            ));
+            .note("seed-and-grow handles direct left recursion only; see `PLAN.md` §6.3")
+            .note("rewrite the cycle so the recursion is direct, or use repetition"));
         }
 
         // Nothing honours `(error)` yet, and ungated it would run in the normal pass and
@@ -126,7 +127,7 @@ impl<'a> Gen<'a> {
 // Start rule: `{start}`.
 // Actions are ignored at this milestone; every rule yields a generic `Node`.
 
-use {rt}::{{Node, PResult, ParseError, ParserState, TokenKind, tokenize}};
+use {rt}::{{self as rt, Node, PResult, ParseError, ParserState, TokenKind, tokenize}};
 
 /// Punctuation the grammar mentions, longest first, so that the tokeniser matches `**`
 /// as one token rather than two. Alphanumeric literals are absent: those arrive as
@@ -136,6 +137,16 @@ const LITERALS: &[&str] = &[{literals}];
 #[allow(dead_code)]
 pub struct {name} {{
     s: ParserState,
+}}
+
+// Lets the runtime's rule decorators — trace, memo, seed-and-grow — reach the cursor.
+impl rt::HasState for {name} {{
+    fn state(&self) -> &ParserState {{
+        &self.s
+    }}
+    fn state_mut(&mut self) -> &mut ParserState {{
+        &mut self.s
+    }}
 }}
 
 // `non_snake_case` is allowed because synthetic rules are named `_loop0_1`, which becomes
@@ -211,33 +222,38 @@ impl {name} {{
         let method = self.method_name(rule);
         let name = &rule.name;
 
-        // A thin wrapper carries the trace bookkeeping so that the body can return from
-        // anywhere. With the feature off it collapses to a plain delegating call.
-        let _ = write!(
-            self.out,
-            "
-    fn {method}(&mut self) -> PResult {{
-        #[cfg(feature = \"trace\")]
-        {{
-            self.s.trace('>', \"{name}\", 0, \"\");
-            self.s.level += 1;
-        }}
-        let _out = self.{method}_body();
-        #[cfg(feature = \"trace\")]
-        {{
-            self.s.level -= 1;
-            match &_out {{
-                Ok(Some(_)) => self.s.trace('+', \"{name}\", 0, \"matched\"),
-                Ok(None) => self.s.trace('-', \"{name}\", 0, \"failed\"),
-                Err(_) => self.s.trace('!', \"{name}\", 0, \"error\"),
-            }}
-        }}
-        _out
-    }}
+        // Left-recursive rules need the memo cache to hold the seed, so they get it
+        // whether or not the grammar asked for `(memo)`.
+        let id = rule.id.0;
+        let decorator = match (rule.left_recursive, rule.memo) {
+            (true, _) => Some(format!("rt::memo_left_rec(_p, {id}, Self::{method}_body)")),
+            (false, true) => Some(format!("rt::memo(_p, {id}, Self::{method}_body)")),
+            (false, false) => None,
+        };
 
-    fn {method}_body(&mut self) -> PResult {{
+        // The body only needs a function of its own when something wraps it. Where that
+        // does not happen the rule is one function, and the split stays a signal that
+        // this rule is memoised.
+        let split = decorator.is_some() || self.opts.trace;
+        let body_fn = if split { format!("{method}_body") } else { method.clone() };
+
+        if split {
+            let call = match (&decorator, self.opts.trace) {
+                (Some(d), false) => d.replace("_p", "self"),
+                (Some(d), true) => format!("rt::traced(\"{name}\", self, |_p| {d})"),
+                (None, _) => format!("rt::traced(\"{name}\", self, Self::{method}_body)"),
+            };
+            let _ = write!(
+                self.out,
+                "
+    fn {method}(&mut self) -> PResult {{
+        {call}
+    }}
 "
-        );
+            );
+        }
+
+        let _ = write!(self.out, "\n    fn {body_fn}(&mut self) -> PResult {{\n");
 
         match rule.kind {
             RuleKind::Loop0 | RuleKind::Loop1 => self.loop_body(rule)?,

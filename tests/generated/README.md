@@ -16,11 +16,17 @@ files is what shows the effect of an emitter change. CPython commits its 39,628-
 They cannot go stale: `regenerating_is_byte_identical` in `tests/codegen.rs` regenerates
 from the grammar and asserts the result matches byte for byte.
 
+`calc` is checked in twice, with and without `--trace`, so both emitter paths are
+compiled and run. One grammar is enough, and calc is the one whose traced output also
+covers tracing composed over `memo_left_rec`.
+
 To refresh after changing the emitter or a grammar:
 
 ```sh
 cargo run -- gen-rust grammar/json.peg > tests/generated/json_parser.rs
 cargo run -- gen-rust grammar/expr.peg > tests/generated/expr_parser.rs
+cargo run -- gen-rust grammar/calc.peg > tests/generated/calc_parser.rs
+cargo run -- gen-rust --trace grammar/calc.peg > tests/generated/calc_traced_parser.rs
 ```
 
 `.gitattributes` marks them `linguist-generated -diff`, so they collapse in review and do

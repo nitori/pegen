@@ -17,6 +17,15 @@ mod expr {
     include!("generated/expr_parser.rs");
 }
 
+mod calc {
+    include!("generated/calc_parser.rs");
+}
+
+/// The same grammar with `--trace`, so both emitter paths are compiled and run.
+mod calc_traced {
+    include!("generated/calc_traced_parser.rs");
+}
+
 // ---- generated parsers actually parse ---------------------------------------
 
 fn json_sexp(src: &str) -> String {
@@ -68,6 +77,89 @@ fn json_rejects_malformed_input() {
     for bad in ["{", "[1,", "{\"a\" 1}", "tru", ""] {
         assert!(json::Parser::parse(bad).is_err(), "should have rejected {bad:?}");
     }
+}
+
+// ---- left recursion ----------------------------------------------------------
+
+fn calc_sexp(src: &str) -> String {
+    match calc::Parser::parse(src) {
+        Ok(node) => node.sexp(),
+        Err(e) => panic!("failed to parse {src:?}: {e}"),
+    }
+}
+
+#[test]
+fn left_recursion_produces_a_left_leaning_tree() {
+    // The whole point: `1 - 2 - 3` must group as `(1 - 2) - 3`, so the nested `expr`
+    // sits on the left. A repetition rewrite cannot express this.
+    let sexp = calc_sexp("1 - 2 - 3");
+    assert!(sexp.starts_with("(start (expr (expr (expr (term"), "{sexp}");
+    assert!(sexp.ends_with("3)))) <EndMarker>)"), "{sexp}");
+}
+
+#[test]
+fn precedence_survives_left_recursion() {
+    // `*` binds tighter, so the multiplication must be nested under the addition.
+    let sexp = calc_sexp("1 + 2 * 3");
+    let add = sexp.find('+').expect("no +");
+    let mul = sexp.find('*').expect("no *");
+    assert!(add < mul, "`*` should be deeper than `+`: {sexp}");
+}
+
+#[test]
+fn calc_parses_the_shapes_the_grammar_declares() {
+    for src in ["1", "a", "-1", "1 + 2", "(1 + 2) * 3", "1 - -2", "a / b / c"] {
+        assert!(calc::Parser::parse(src).is_ok(), "should have parsed {src:?}");
+    }
+}
+
+#[test]
+fn calc_rejects_malformed_input() {
+    for bad in ["1 +", "(1", "* 2", "1 2", ""] {
+        assert!(calc::Parser::parse(bad).is_err(), "should have rejected {bad:?}");
+    }
+}
+
+#[test]
+fn seed_and_grow_terminates_on_deep_input() {
+    // A naive left-recursive parser overflows the stack here.
+    let src = (0..500).map(|i| i.to_string()).collect::<Vec<_>>().join(" + ");
+    assert!(calc::Parser::parse(&src).is_ok());
+}
+
+#[test]
+fn the_traced_variant_parses_identically() {
+    // Tracing must be observation only. It also proves the `--trace` emitter compiles.
+    for src in ["1 - 2 - 3", "1 + 2 * 3", "(1 + 2) * 3", "-x"] {
+        let plain = calc::Parser::parse(src).unwrap().sexp();
+        let traced = calc_traced::Parser::parse(src).unwrap().sexp();
+        assert_eq!(plain, traced, "{src}");
+    }
+}
+
+#[test]
+fn the_memo_flag_emits_a_cache_layer_and_nothing_else_does() {
+    let out = pegen::generate_rust("start: e ENDMARKER\ne (memo): NAME\n", &Options::default())
+        .unwrap();
+    assert!(out.contains("rt::memo(self, 1, Self::r_e_body)"), "{out}");
+    // Opt-in: an unflagged rule is a single function, with no body split at all.
+    assert!(!out.contains("r_start_body"), "{out}");
+
+    // The third traced shape. `calc_traced` compiles the other two; no checked-in
+    // grammar combines `--trace` with a plain `(memo)` rule, so assert it here.
+    let opts = Options { trace: true, ..Default::default() };
+    let traced = pegen::generate_rust("start: e ENDMARKER\ne (memo): NAME\n", &opts).unwrap();
+    assert!(
+        traced.contains("rt::traced(\"e\", self, |_p| rt::memo(_p, 1, Self::r_e_body))"),
+        "{traced}"
+    );
+}
+
+#[test]
+fn indirect_left_recursion_is_still_refused() {
+    let err = pegen::generate_rust("start: a\na: b '+'\nb: a\n", &Options::default())
+        .unwrap_err();
+    assert!(err.msg.contains("indirectly left-recursive"), "{}", err.msg);
 }
 
 // ---- forced items (`&&`) -----------------------------------------------------
@@ -134,53 +226,56 @@ fn optional_items_are_absent_from_the_tree_when_unmatched() {
 
 #[test]
 fn regenerating_is_byte_identical() {
-    for (grammar, generated, path) in [
+    let plain = Options::default();
+    let traced = Options { trace: true, ..Default::default() };
+
+    for (grammar, generated, opts, path) in [
         (
             include_str!("../grammar/json.peg"),
             include_str!("generated/json_parser.rs"),
+            &plain,
             "tests/generated/json_parser.rs",
         ),
         (
             include_str!("../grammar/expr.peg"),
             include_str!("generated/expr_parser.rs"),
+            &plain,
             "tests/generated/expr_parser.rs",
         ),
+        (
+            include_str!("../grammar/calc.peg"),
+            include_str!("generated/calc_parser.rs"),
+            &plain,
+            "tests/generated/calc_parser.rs",
+        ),
+        (
+            include_str!("../grammar/calc.peg"),
+            include_str!("generated/calc_traced_parser.rs"),
+            &traced,
+            "tests/generated/calc_traced_parser.rs",
+        ),
     ] {
-        let fresh = pegen::generate_rust(grammar, &Options::default())
-            .expect("grammar should generate");
-        assert_eq!(
-            fresh, generated,
-            "{path} is stale — regenerate it with `cargo run -- gen-rust`"
-        );
+        let fresh = pegen::generate_rust(grammar, opts).expect("grammar should generate");
+        assert_eq!(fresh, generated, "{path} is stale — see tests/generated/README.md");
     }
 }
 
 // ---- what the backend refuses -----------------------------------------------
 
 #[test]
-fn left_recursion_is_refused_rather_than_emitted() {
-    // A generated parser for a left-recursive rule would recurse at the same input
-    // position and overflow the stack, so refusing is the only safe answer until
-    // milestone 5 implements seed-and-grow.
-    let src = include_str!("../grammar/calc.peg");
-    let err = pegen::generate_rust(src, &Options::default()).unwrap_err();
-    assert!(err.msg.contains("left-recursive"), "got: {}", err.msg);
-    assert!(err.notes.iter().any(|n| n.contains("milestone 5")));
-}
-
-#[test]
-fn indirect_left_recursion_is_detected() {
-    let src = "start: a\na: b '+'\nb: a\n";
-    let err = pegen::generate_rust(src, &Options::default()).unwrap_err();
-    assert!(err.msg.contains("left-recursive"), "got: {}", err.msg);
+fn direct_left_recursion_is_marked_but_not_refused() {
+    let ir = pegen::compile(include_str!("../grammar/calc.peg")).unwrap();
+    for name in ["expr", "term"] {
+        let r = ir.rules.iter().find(|r| r.name == name).unwrap();
+        assert!(r.left_recursive && !r.left_recursive_indirect, "{name}");
+    }
 }
 
 #[test]
 fn left_recursion_through_a_nullable_prefix_is_detected() {
     // `a: b? a` really is left-recursive, because `b?` may consume nothing.
-    let src = "start: a\na: b? a 'x'\nb: 'y'\n";
-    let err = pegen::generate_rust(src, &Options::default()).unwrap_err();
-    assert!(err.msg.contains("left-recursive"), "got: {}", err.msg);
+    let ir = pegen::compile("start: a\na: b? a 'x'\nb: 'y'\n").unwrap();
+    assert!(ir.rules.iter().find(|r| r.name == "a").unwrap().left_recursive);
 }
 
 #[test]

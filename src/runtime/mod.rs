@@ -5,10 +5,10 @@
 //! small is what makes adding a target cheap, so anything that starts accumulating here
 //! should probably be emitted into generated code instead.
 //!
-//! Milestone 2 scope: enough to run a generated parser that produces a generic [`Node`]
-//! tree. Memoisation (milestone 5) and the declarative tokeniser (milestone 3) will land
-//! here later.
+//! Scope so far: a generic [`Node`] tree and the memo cache. The declarative tokeniser
+//! (milestone 3) lands here later.
 
+use std::collections::HashMap;
 use std::fmt;
 
 // ---- tokens -----------------------------------------------------------------
@@ -60,7 +60,9 @@ impl fmt::Debug for Token {
 /// A generic parse tree.
 ///
 /// Milestone 2 ignores grammar actions entirely, so every rule produces the same shape.
-/// Milestone 4 replaces this with typed AST nodes built by the action DSL.
+/// Milestone 4 replaces this with typed AST nodes built by the action DSL, held in an
+/// arena and referenced by index (`PLAN.md` §5). Until then the memo deep-clones this
+/// tree on every put *and* get, which makes seed-and-grow quadratic.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Node {
     Rule { name: &'static str, children: Vec<Node> },
@@ -130,11 +132,31 @@ pub struct ParserState {
     pos: usize,
     /// Nesting depth, used only for indenting trace output.
     pub level: usize,
+    /// `memo[rule id][pos] = (end position, result)`, grown on demand.
+    ///
+    /// Indexed by rule, not by position. Position-first would need one map per token,
+    /// nearly all holding one or two entries, and an empty `HashMap` still costs 48
+    /// bytes — a million tiny tables instead of a handful of large ones. Rules are few
+    /// and static, so a grammar that memoises nothing never allocates at all.
+    memo: Vec<HashMap<usize, (usize, Option<Node>)>>,
 }
 
 impl ParserState {
     pub fn new(tokens: Vec<Token>) -> Self {
-        ParserState { tokens, pos: 0, level: 0 }
+        ParserState { tokens, pos: 0, level: 0, memo: Vec::new() }
+    }
+
+    /// Look up a memoised result for `rule` at the cursor. An unallocated cache misses.
+    fn memo_get(&self, rule: u32) -> Option<(usize, Option<Node>)> {
+        self.memo.get(rule as usize)?.get(&self.pos).cloned()
+    }
+
+    fn memo_put(&mut self, rule: u32, at: usize, end: usize, res: Option<Node>) {
+        let rule = rule as usize;
+        if self.memo.len() <= rule {
+            self.memo.resize(rule + 1, HashMap::new());
+        }
+        self.memo[rule].insert(at, (end, res));
     }
 
     pub fn mark(&self) -> usize {
@@ -204,7 +226,6 @@ impl ParserState {
         }
     }
 
-    #[cfg(feature = "trace")]
     pub fn trace(&self, marker: char, rule: &str, alt: usize, detail: &str) {
         eprintln!(
             "{:width$}{marker} {rule}[{alt}] {detail}",
@@ -212,6 +233,75 @@ impl ParserState {
             width = self.level * 2
         );
     }
+}
+
+// ---- rule decorators --------------------------------------------------------
+
+/// Implemented by every generated parser, so the decorators below can reach the cursor.
+///
+/// This is the first shard of the backend trait (`PLAN.md` §8), derived from one real
+/// target rather than guessed.
+pub trait HasState {
+    fn state(&self) -> &ParserState;
+    fn state_mut(&mut self) -> &mut ParserState;
+}
+
+/// Blog-series `@memoize`, as a function taking the undecorated body.
+///
+/// A decorator needs no macro here: the raw rule is an ordinary `fn` pointer, so the
+/// wrapper is one generated line and the loop below is written once for all rules.
+pub fn memo<P: HasState>(p: &mut P, id: u32, raw: fn(&mut P) -> PResult) -> PResult {
+    let mark = p.state().mark();
+    if let Some((end, res)) = p.state().memo_get(id) {
+        p.state_mut().reset(end);
+        return Ok(res);
+    }
+    let res = raw(p)?;
+    let end = p.state().mark();
+    p.state_mut().memo_put(id, mark, end, res.clone());
+    Ok(res)
+}
+
+/// Blog-series `@memoize_left_rec`: seed the cache with a failure so the recursive call
+/// terminates, then re-run the body until it stops consuming more input.
+pub fn memo_left_rec<P: HasState>(p: &mut P, id: u32, raw: fn(&mut P) -> PResult) -> PResult {
+    let mark = p.state().mark();
+    if let Some((end, res)) = p.state().memo_get(id) {
+        p.state_mut().reset(end);
+        return Ok(res);
+    }
+
+    p.state_mut().memo_put(id, mark, mark, None);
+    let mut last: Option<Node> = None;
+    let mut last_end = mark;
+    loop {
+        p.state_mut().reset(mark);
+        let res = raw(p)?;
+        let end = p.state().mark();
+        if res.is_none() || end <= last_end {
+            break;
+        }
+        last = res;
+        last_end = end;
+        p.state_mut().memo_put(id, mark, last_end, last.clone());
+    }
+
+    p.state_mut().reset(last_end);
+    Ok(last)
+}
+
+/// Trace bookkeeping around a rule. Only parsers generated with `--trace` call this.
+pub fn traced<P: HasState>(name: &str, p: &mut P, raw: fn(&mut P) -> PResult) -> PResult {
+    p.state().trace('>', name, 0, "");
+    p.state_mut().level += 1;
+    let out = raw(p);
+    p.state_mut().level -= 1;
+    match &out {
+        Ok(Some(_)) => p.state().trace('+', name, 0, "matched"),
+        Ok(None) => p.state().trace('-', name, 0, "failed"),
+        Err(_) => p.state().trace('!', name, 0, "error"),
+    }
+    out
 }
 
 // ---- tokeniser --------------------------------------------------------------
@@ -345,4 +435,29 @@ pub fn tokenize(source: &str, literals: &[&str]) -> Result<Vec<Token>, ParseErro
         end: source.len(),
     });
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_memo_cache_is_indexed_by_rule_and_grown_on_demand() {
+        let mut s = ParserState::new(tokenize("a b c", &[]).unwrap());
+        assert!(s.memo.is_empty());
+
+        assert_eq!(s.memo_get(0), None);
+        assert!(s.memo.is_empty(), "a lookup must not allocate");
+
+        // Grows to the rule id, never to the input length.
+        s.memo_put(1, 0, 4, None);
+        assert_eq!(s.memo.len(), 2);
+        assert!(s.memo.len() < s.tokens.len());
+        assert_eq!(s.memo_get(1), Some((4, None)));
+
+        // A different position under the same rule reuses the one map.
+        s.memo_put(1, 2, 5, None);
+        assert_eq!(s.memo.len(), 2);
+        assert_eq!(s.memo[1].len(), 2);
+    }
 }

@@ -3,7 +3,7 @@
 // Start rule: `start`.
 // Actions are ignored at this milestone; every rule yields a generic `Node`.
 
-use pegen::runtime::{Node, PResult, ParseError, ParserState, TokenKind, tokenize};
+use pegen::runtime::{self as rt, Node, PResult, ParseError, ParserState, TokenKind, tokenize};
 
 /// Punctuation the grammar mentions, longest first, so that the tokeniser matches `**`
 /// as one token rather than two. Alphanumeric literals are absent: those arrive as
@@ -13,6 +13,16 @@ const LITERALS: &[&str] = &["**", "(", ")", "*", "+", ",", "-", "/"];
 #[allow(dead_code)]
 pub struct Parser {
     s: ParserState,
+}
+
+// Lets the runtime's rule decorators — trace, memo, seed-and-grow — reach the cursor.
+impl rt::HasState for Parser {
+    fn state(&self) -> &ParserState {
+        &self.s
+    }
+    fn state_mut(&mut self) -> &mut ParserState {
+        &mut self.s
+    }
 }
 
 // `non_snake_case` is allowed because synthetic rules are named `_loop0_1`, which becomes
@@ -38,25 +48,6 @@ impl Parser {
     }
 
     fn r_start(&mut self) -> PResult {
-        #[cfg(feature = "trace")]
-        {
-            self.s.trace('>', "start", 0, "");
-            self.s.level += 1;
-        }
-        let _out = self.r_start_body();
-        #[cfg(feature = "trace")]
-        {
-            self.s.level -= 1;
-            match &_out {
-                Ok(Some(_)) => self.s.trace('+', "start", 0, "matched"),
-                Ok(None) => self.s.trace('-', "start", 0, "failed"),
-                Err(_) => self.s.trace('!', "start", 0, "error"),
-            }
-        }
-        _out
-    }
-
-    fn r_start_body(&mut self) -> PResult {
         let _mark = self.s.mark();
 
         // expression ENDMARKER
@@ -72,25 +63,6 @@ impl Parser {
     }
 
     fn r_expression(&mut self) -> PResult {
-        #[cfg(feature = "trace")]
-        {
-            self.s.trace('>', "expression", 0, "");
-            self.s.level += 1;
-        }
-        let _out = self.r_expression_body();
-        #[cfg(feature = "trace")]
-        {
-            self.s.level -= 1;
-            match &_out {
-                Ok(Some(_)) => self.s.trace('+', "expression", 0, "matched"),
-                Ok(None) => self.s.trace('-', "expression", 0, "failed"),
-                Err(_) => self.s.trace('!', "expression", 0, "error"),
-            }
-        }
-        _out
-    }
-
-    fn r_expression_body(&mut self) -> PResult {
         let _mark = self.s.mark();
 
         // term _loop0_2
@@ -106,25 +78,6 @@ impl Parser {
     }
 
     fn r_add_op(&mut self) -> PResult {
-        #[cfg(feature = "trace")]
-        {
-            self.s.trace('>', "add_op", 0, "");
-            self.s.level += 1;
-        }
-        let _out = self.r_add_op_body();
-        #[cfg(feature = "trace")]
-        {
-            self.s.level -= 1;
-            match &_out {
-                Ok(Some(_)) => self.s.trace('+', "add_op", 0, "matched"),
-                Ok(None) => self.s.trace('-', "add_op", 0, "failed"),
-                Err(_) => self.s.trace('!', "add_op", 0, "error"),
-            }
-        }
-        _out
-    }
-
-    fn r_add_op_body(&mut self) -> PResult {
         let _mark = self.s.mark();
 
         // '+'
@@ -147,25 +100,6 @@ impl Parser {
     }
 
     fn r_term(&mut self) -> PResult {
-        #[cfg(feature = "trace")]
-        {
-            self.s.trace('>', "term", 0, "");
-            self.s.level += 1;
-        }
-        let _out = self.r_term_body();
-        #[cfg(feature = "trace")]
-        {
-            self.s.level -= 1;
-            match &_out {
-                Ok(Some(_)) => self.s.trace('+', "term", 0, "matched"),
-                Ok(None) => self.s.trace('-', "term", 0, "failed"),
-                Err(_) => self.s.trace('!', "term", 0, "error"),
-            }
-        }
-        _out
-    }
-
-    fn r_term_body(&mut self) -> PResult {
         let _mark = self.s.mark();
 
         // factor _loop0_4
@@ -181,25 +115,6 @@ impl Parser {
     }
 
     fn r_mul_op(&mut self) -> PResult {
-        #[cfg(feature = "trace")]
-        {
-            self.s.trace('>', "mul_op", 0, "");
-            self.s.level += 1;
-        }
-        let _out = self.r_mul_op_body();
-        #[cfg(feature = "trace")]
-        {
-            self.s.level -= 1;
-            match &_out {
-                Ok(Some(_)) => self.s.trace('+', "mul_op", 0, "matched"),
-                Ok(None) => self.s.trace('-', "mul_op", 0, "failed"),
-                Err(_) => self.s.trace('!', "mul_op", 0, "error"),
-            }
-        }
-        _out
-    }
-
-    fn r_mul_op_body(&mut self) -> PResult {
         let _mark = self.s.mark();
 
         // '*'
@@ -222,25 +137,6 @@ impl Parser {
     }
 
     fn r_factor(&mut self) -> PResult {
-        #[cfg(feature = "trace")]
-        {
-            self.s.trace('>', "factor", 0, "");
-            self.s.level += 1;
-        }
-        let _out = self.r_factor_body();
-        #[cfg(feature = "trace")]
-        {
-            self.s.level -= 1;
-            match &_out {
-                Ok(Some(_)) => self.s.trace('+', "factor", 0, "matched"),
-                Ok(None) => self.s.trace('-', "factor", 0, "failed"),
-                Err(_) => self.s.trace('!', "factor", 0, "error"),
-            }
-        }
-        _out
-    }
-
-    fn r_factor_body(&mut self) -> PResult {
         let _mark = self.s.mark();
 
         // '-' factor
@@ -264,25 +160,6 @@ impl Parser {
     }
 
     fn r_power(&mut self) -> PResult {
-        #[cfg(feature = "trace")]
-        {
-            self.s.trace('>', "power", 0, "");
-            self.s.level += 1;
-        }
-        let _out = self.r_power_body();
-        #[cfg(feature = "trace")]
-        {
-            self.s.level -= 1;
-            match &_out {
-                Ok(Some(_)) => self.s.trace('+', "power", 0, "matched"),
-                Ok(None) => self.s.trace('-', "power", 0, "failed"),
-                Err(_) => self.s.trace('!', "power", 0, "error"),
-            }
-        }
-        _out
-    }
-
-    fn r_power_body(&mut self) -> PResult {
         let _mark = self.s.mark();
 
         // atom _tmp_5?
@@ -300,25 +177,6 @@ impl Parser {
     }
 
     fn r_atom(&mut self) -> PResult {
-        #[cfg(feature = "trace")]
-        {
-            self.s.trace('>', "atom", 0, "");
-            self.s.level += 1;
-        }
-        let _out = self.r_atom_body();
-        #[cfg(feature = "trace")]
-        {
-            self.s.level -= 1;
-            match &_out {
-                Ok(Some(_)) => self.s.trace('+', "atom", 0, "matched"),
-                Ok(None) => self.s.trace('-', "atom", 0, "failed"),
-                Err(_) => self.s.trace('!', "atom", 0, "error"),
-            }
-        }
-        _out
-    }
-
-    fn r_atom_body(&mut self) -> PResult {
         let _mark = self.s.mark();
 
         // NAME '(' args? ')'
@@ -366,25 +224,6 @@ impl Parser {
     }
 
     fn r_args(&mut self) -> PResult {
-        #[cfg(feature = "trace")]
-        {
-            self.s.trace('>', "args", 0, "");
-            self.s.level += 1;
-        }
-        let _out = self.r_args_body();
-        #[cfg(feature = "trace")]
-        {
-            self.s.level -= 1;
-            match &_out {
-                Ok(Some(_)) => self.s.trace('+', "args", 0, "matched"),
-                Ok(None) => self.s.trace('-', "args", 0, "failed"),
-                Err(_) => self.s.trace('!', "args", 0, "error"),
-            }
-        }
-        _out
-    }
-
-    fn r_args_body(&mut self) -> PResult {
         let _mark = self.s.mark();
 
         // _gather_7
@@ -399,25 +238,6 @@ impl Parser {
     }
 
     fn r__tmp_1(&mut self) -> PResult {
-        #[cfg(feature = "trace")]
-        {
-            self.s.trace('>', "_tmp_1", 0, "");
-            self.s.level += 1;
-        }
-        let _out = self.r__tmp_1_body();
-        #[cfg(feature = "trace")]
-        {
-            self.s.level -= 1;
-            match &_out {
-                Ok(Some(_)) => self.s.trace('+', "_tmp_1", 0, "matched"),
-                Ok(None) => self.s.trace('-', "_tmp_1", 0, "failed"),
-                Err(_) => self.s.trace('!', "_tmp_1", 0, "error"),
-            }
-        }
-        _out
-    }
-
-    fn r__tmp_1_body(&mut self) -> PResult {
         let _mark = self.s.mark();
 
         // add_op term
@@ -433,25 +253,6 @@ impl Parser {
     }
 
     fn r__loop0_2(&mut self) -> PResult {
-        #[cfg(feature = "trace")]
-        {
-            self.s.trace('>', "_loop0_2", 0, "");
-            self.s.level += 1;
-        }
-        let _out = self.r__loop0_2_body();
-        #[cfg(feature = "trace")]
-        {
-            self.s.level -= 1;
-            match &_out {
-                Ok(Some(_)) => self.s.trace('+', "_loop0_2", 0, "matched"),
-                Ok(None) => self.s.trace('-', "_loop0_2", 0, "failed"),
-                Err(_) => self.s.trace('!', "_loop0_2", 0, "error"),
-            }
-        }
-        _out
-    }
-
-    fn r__loop0_2_body(&mut self) -> PResult {
         let _start = self.s.mark();
         let mut _items: Vec<Node> = Vec::new();
         'outer: loop {
@@ -470,25 +271,6 @@ impl Parser {
     }
 
     fn r__tmp_3(&mut self) -> PResult {
-        #[cfg(feature = "trace")]
-        {
-            self.s.trace('>', "_tmp_3", 0, "");
-            self.s.level += 1;
-        }
-        let _out = self.r__tmp_3_body();
-        #[cfg(feature = "trace")]
-        {
-            self.s.level -= 1;
-            match &_out {
-                Ok(Some(_)) => self.s.trace('+', "_tmp_3", 0, "matched"),
-                Ok(None) => self.s.trace('-', "_tmp_3", 0, "failed"),
-                Err(_) => self.s.trace('!', "_tmp_3", 0, "error"),
-            }
-        }
-        _out
-    }
-
-    fn r__tmp_3_body(&mut self) -> PResult {
         let _mark = self.s.mark();
 
         // mul_op factor
@@ -504,25 +286,6 @@ impl Parser {
     }
 
     fn r__loop0_4(&mut self) -> PResult {
-        #[cfg(feature = "trace")]
-        {
-            self.s.trace('>', "_loop0_4", 0, "");
-            self.s.level += 1;
-        }
-        let _out = self.r__loop0_4_body();
-        #[cfg(feature = "trace")]
-        {
-            self.s.level -= 1;
-            match &_out {
-                Ok(Some(_)) => self.s.trace('+', "_loop0_4", 0, "matched"),
-                Ok(None) => self.s.trace('-', "_loop0_4", 0, "failed"),
-                Err(_) => self.s.trace('!', "_loop0_4", 0, "error"),
-            }
-        }
-        _out
-    }
-
-    fn r__loop0_4_body(&mut self) -> PResult {
         let _start = self.s.mark();
         let mut _items: Vec<Node> = Vec::new();
         'outer: loop {
@@ -541,25 +304,6 @@ impl Parser {
     }
 
     fn r__tmp_5(&mut self) -> PResult {
-        #[cfg(feature = "trace")]
-        {
-            self.s.trace('>', "_tmp_5", 0, "");
-            self.s.level += 1;
-        }
-        let _out = self.r__tmp_5_body();
-        #[cfg(feature = "trace")]
-        {
-            self.s.level -= 1;
-            match &_out {
-                Ok(Some(_)) => self.s.trace('+', "_tmp_5", 0, "matched"),
-                Ok(None) => self.s.trace('-', "_tmp_5", 0, "failed"),
-                Err(_) => self.s.trace('!', "_tmp_5", 0, "error"),
-            }
-        }
-        _out
-    }
-
-    fn r__tmp_5_body(&mut self) -> PResult {
         let _mark = self.s.mark();
 
         // '**' factor
@@ -575,25 +319,6 @@ impl Parser {
     }
 
     fn r__loop0_6(&mut self) -> PResult {
-        #[cfg(feature = "trace")]
-        {
-            self.s.trace('>', "_loop0_6", 0, "");
-            self.s.level += 1;
-        }
-        let _out = self.r__loop0_6_body();
-        #[cfg(feature = "trace")]
-        {
-            self.s.level -= 1;
-            match &_out {
-                Ok(Some(_)) => self.s.trace('+', "_loop0_6", 0, "matched"),
-                Ok(None) => self.s.trace('-', "_loop0_6", 0, "failed"),
-                Err(_) => self.s.trace('!', "_loop0_6", 0, "error"),
-            }
-        }
-        _out
-    }
-
-    fn r__loop0_6_body(&mut self) -> PResult {
         let _start = self.s.mark();
         let mut _items: Vec<Node> = Vec::new();
         'outer: loop {
@@ -613,25 +338,6 @@ impl Parser {
     }
 
     fn r__gather_7(&mut self) -> PResult {
-        #[cfg(feature = "trace")]
-        {
-            self.s.trace('>', "_gather_7", 0, "");
-            self.s.level += 1;
-        }
-        let _out = self.r__gather_7_body();
-        #[cfg(feature = "trace")]
-        {
-            self.s.level -= 1;
-            match &_out {
-                Ok(Some(_)) => self.s.trace('+', "_gather_7", 0, "matched"),
-                Ok(None) => self.s.trace('-', "_gather_7", 0, "failed"),
-                Err(_) => self.s.trace('!', "_gather_7", 0, "error"),
-            }
-        }
-        _out
-    }
-
-    fn r__gather_7_body(&mut self) -> PResult {
         let _mark = self.s.mark();
 
         // expression _loop0_6

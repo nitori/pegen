@@ -6,8 +6,8 @@
 # case that actually matters, and demanding arithmetic from a toy grammar would grow the
 # DSL for no reason.
 #
-# `expr` and `term` are left-recursive on purpose. Milestone 5 turns that on; until then
-# this file exists to be parsed and desugared, not run.
+# `expr` and `term` are left-recursive on purpose, so the tree shape records that the
+# operators bind left. The backend compiles them with seed-and-grow.
 
 start[expr]: a=expr ENDMARKER { a }
 
