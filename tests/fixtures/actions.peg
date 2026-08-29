@@ -1,0 +1,65 @@
+# Every corner of the action DSL, in one grammar.
+#
+# `json.peg` and `calc.peg` are real grammars and only reach the parts they need —
+# construction, token fields, the empty list. This one exists to reach the rest: `++`,
+# `::`, `??`, `flatten`, projection, and field access on a product. It is a plausible
+# little record language rather than nonsense, but nothing generates a parser from it;
+# the point is that the checker accepts all of it.
+
+tokens {
+    NAME   = /[A-Za-z_][A-Za-z0-9_]*/
+    NUMBER = /[0-9]+/
+    skip   = /[ \t\r\n]+/
+}
+
+ast {
+    module = (item* items)
+
+    item = Let(string name, expr value)
+         | Group(item* items)
+
+    expr = Num(string value)
+         | Ref(string name)
+         | Call(string name, expr* args)
+
+    binding = (string key, expr value)
+}
+
+start[module]: a=item* $ { module(items: a) }
+
+# `??` supplies a value when an optional item did not match.
+item[item]:
+    | 'let' n=NAME '=' v=[expr] { Let(name: n.text, value: v ?? Num(value: "0")) }
+    | 'group' '{' a=group_items '}' { Group(items: a) }
+
+# `flatten` turns a list of lists into a list — the one shape that needs a builtin.
+group_items[item*]: a=item_run+ { flatten(a) }
+
+item_run[item*]: a=item+ { a }
+
+expr[expr]:
+    | 'call' n=NAME '(' a=[args] ')' { Call(name: n.text, args: a ?? []) }
+    | atom
+
+# `::` prepends one value to a list; `++` joins two.
+consed[expr*]: 'pair' h=atom t=args { h :: t }
+
+joined[expr*]: 'both' l=args r=args { l ++ r }
+
+args[expr*]: a=','.expr+ { a }
+
+atom[expr]:
+    | a=NUMBER { Num(value: a.value) }
+    | a=NAME { Ref(name: a.text) }
+
+# Projection pulls one field out of every element of a list.
+bindings[binding*]: a=','.binding+ { a }
+
+binding[binding]: k=NAME ':' v=expr { binding(key: k.text, value: v) }
+
+keys[string*]: a=bindings { a.[key] }
+
+values[expr*]: a=bindings { a.[value] }
+
+# A product type has one variant, so its fields are always there to read.
+first_key[string]: a=binding { a.key }

@@ -53,6 +53,10 @@ pub struct Ir {
     /// Declared rules first, in source order, then synthetic ones. `rules[i].id == i`.
     pub rules: Vec<Rule>,
     pub start: RuleId,
+    /// The declared AST, when the grammar has an `ast { … }` block. Actions have already
+    /// been checked against it; emitting its types is milestone 4's second half, and
+    /// until then only the generic `Node` tree exists.
+    pub schema: Option<crate::ast::Schema>,
 }
 
 impl Ir {
@@ -109,7 +113,8 @@ impl Pattern {
 pub struct Rule {
     pub id: RuleId,
     pub name: String,
-    /// Return type annotation, verbatim. Parsed but unused until milestone 4.
+    /// Return type annotation, verbatim. A backend with a declared AST to resolve it
+    /// against turns it into a type; without one it is opaque text nobody reads.
     pub ty: Option<String>,
     pub flags: Vec<String>,
     pub kind: RuleKind,
@@ -133,11 +138,15 @@ pub struct Alt {
     pub span: Span,
 }
 
-/// An action body, captured verbatim. Milestone 4 parses `text` as the action DSL; until
-/// then it is carried through untouched.
+/// An action body.
+///
+/// `text` is the source verbatim, and is all a grammar without an `ast { … }` block has.
+/// `expr` is the parsed action DSL, present only when there is a declared AST — which is
+/// also the only case where a backend compiles the action rather than ignoring it.
 #[derive(Clone, Debug)]
 pub struct Action {
     pub text: String,
+    pub expr: Option<crate::meta::cst::Expr>,
     pub span: Span,
 }
 

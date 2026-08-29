@@ -84,7 +84,8 @@ pub fn desugar(grammar: &cst::Grammar) -> Result<Ir> {
     rules.extend(d.synth);
     debug_assert!(rules.iter().enumerate().all(|(i, r)| r.id.0 == i));
 
-    Ok(Ir { metas, tokens: tokens(grammar)?, rules, start })
+    // The schema is attached by `crate::compile`, which is where checking happens.
+    Ok(Ir { metas, tokens: tokens(grammar)?, rules, start, schema: None })
 }
 
 struct Desugar<'a> {
@@ -109,7 +110,7 @@ impl<'a> Desugar<'a> {
     /// `(',' c=expression { c })` and `(',' z=expression { z })` are alpha-equivalent but
     /// are not merged. Over `python.gram` that costs 5 extra rules out of 92 — the exact
     /// difference against CPython's 87. Merging them would require proving two action
-    /// bodies equivalent under renaming, and actions are opaque text until milestone 4.
+    /// bodies equivalent under renaming, and two actions that differ are not the same.
     /// Under-merging wastes a function; over-merging would silently miscompile, so the
     /// conservative direction is the correct one to be wrong in.
     ///
@@ -177,6 +178,7 @@ impl<'a> Desugar<'a> {
             items,
             action: alt.action.as_ref().map(|a| Action {
                 text: a.text.clone(),
+                expr: a.expr.clone(),
                 span: a.span,
             }),
             span: alt.span,

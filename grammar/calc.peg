@@ -15,6 +15,19 @@ tokens {
     skip   = /[ \t\r\n]+/
 }
 
+# The tree the actions build. `operator` and `unaryop` are enumerations: variants with
+# no fields, which is what lets an action write a bare `Add`.
+ast {
+    expr = BinOp(expr left, operator op, expr right)
+         | UnaryOp(unaryop op, expr operand)
+         | Num(string value)
+         | Name(string id)
+
+    operator = Add | Sub | Mul | Div
+
+    unaryop = Neg
+}
+
 start[expr]: a=expr ENDMARKER { a }
 
 expr[expr]:

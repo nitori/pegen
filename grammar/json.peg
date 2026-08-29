@@ -16,6 +16,22 @@ tokens {
     skip   = /[ \t\r\n]+/
 }
 
+# The tree the actions build. Declared rather than inferred, so a misspelt node or a
+# missing field is a grammar error instead of a surprise downstream.
+#
+# `Num` holds a string: JSON's number syntax is wider than any one numeric type, and
+# deciding between int and float is the consumer's business, not the parser's.
+ast {
+    Value = Object(Member* members)
+          | Array(Value* items)
+          | Str(string value)
+          | Num(string value)
+          | Bool(bool value)
+          | Null
+
+    Member = (string key, Value value)
+}
+
 start[Value]: a=value ENDMARKER { a }
 
 value[Value]:

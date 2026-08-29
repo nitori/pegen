@@ -132,16 +132,21 @@ impl<'a> Parser<'a> {
         }
 
         let mut tokens = Vec::new();
+        let mut ast = Vec::new();
         let mut rules = Vec::new();
         while !self.at(TokKind::EndMarker) {
             // Stray NEWLINEs between rules are harmless.
             if self.eat(TokKind::Newline) {
                 continue;
             }
-            // `tokens` is not reserved: only the following `{` makes it a block, so a
-            // grammar may still have a rule called `tokens`.
+            // `tokens` and `ast` are not reserved: only the following `{` makes either a
+            // block, so a grammar may still have rules with those names.
             if self.at_name("tokens") && self.peek_at(1).is_op("{") {
                 tokens.extend(self.token_block()?);
+                continue;
+            }
+            if self.at_name("ast") && self.peek_at(1).is_op("{") {
+                ast.extend(self.ast_block()?);
                 continue;
             }
             rules.push(self.rule()?);
@@ -151,8 +156,105 @@ impl<'a> Parser<'a> {
             return Err(Diagnostic::new(start, "grammar contains no rules"));
         }
 
+        // Actions are only a DSL when there is a declared AST to check them against.
+        if !ast.is_empty() {
+            parse_actions(&mut rules)?;
+        }
+
         let end = self.peek().span;
-        Ok(Grammar { metas, tokens, rules, span: start.to(end) })
+        Ok(Grammar { metas, tokens, ast, rules, span: start.to(end) })
+    }
+
+    /// ```text
+    /// ast_block: "ast" "{" ast_decl+ "}" NEWLINE
+    /// ast_decl:  NAME "=" "|".variant+
+    /// variant:   NAME fields? | fields
+    /// fields:    "(" ",".field* ")"
+    /// field:     NAME ("*" | "?")? NAME
+    /// ```
+    ///
+    /// Self-delimiting like `token_block`, and for the same reason: braces suppress
+    /// layout, so a declaration ends where the next `NAME =` begins.
+    fn ast_block(&mut self) -> Result<Vec<AstDecl>> {
+        let open = self.bump().span; // `ast`
+        self.expect_op("{")?;
+
+        let mut decls = Vec::new();
+        while !self.at_op("}") {
+            if self.at(TokKind::EndMarker) {
+                return Err(Diagnostic::new(open, "unterminated `ast` block"));
+            }
+            decls.push(self.ast_decl()?);
+        }
+
+        self.expect_op("}")?;
+        self.eat(TokKind::Newline);
+
+        if decls.is_empty() {
+            return Err(Diagnostic::new(open, "`ast` block is empty"));
+        }
+        Ok(decls)
+    }
+
+    fn ast_decl(&mut self) -> Result<AstDecl> {
+        let name = self.expect(TokKind::Name)?;
+        self.expect_op("=")?;
+
+        let mut variants = vec![self.variant(&name.text)?];
+        while self.eat_op("|") {
+            variants.push(self.variant(&name.text)?);
+        }
+
+        let span = name.span.to(variants.last().expect("at least one variant").span);
+        Ok(AstDecl { name: name.text, variants, span })
+    }
+
+    fn variant(&mut self, owner: &str) -> Result<Variant> {
+        let start = self.peek().span;
+
+        // `Name = (fields)` — a product, whose single variant takes the type's own name.
+        if self.at_op("(") {
+            let fields = self.field_list()?;
+            let span = start.to(self.prev_span());
+            return Ok(Variant { name: owner.to_string(), fields, span });
+        }
+
+        let name = self.expect(TokKind::Name)?;
+        let fields = if self.at_op("(") { self.field_list()? } else { Vec::new() };
+        Ok(Variant { name: name.text, fields, span: start.to(self.prev_span()) })
+    }
+
+    fn field_list(&mut self) -> Result<Vec<Field>> {
+        self.expect_op("(")?;
+        let mut out = Vec::new();
+        if !self.at_op(")") {
+            loop {
+                out.push(self.field()?);
+                if !self.eat_op(",") {
+                    break;
+                }
+            }
+        }
+        self.expect_op(")")?;
+        Ok(out)
+    }
+
+    fn field(&mut self) -> Result<Field> {
+        let ty = self.type_expr()?;
+        let name = self.expect(TokKind::Name)?;
+        Ok(Field { span: ty.span.to(name.span), ty, name: name.text })
+    }
+
+    fn type_expr(&mut self) -> Result<TypeExpr> {
+        let name = self.expect(TokKind::Name)?;
+        let (card, end) = if self.at_op("*") {
+            (Card::Many, self.bump().span)
+        } else if self.at_op("?") {
+            (Card::Opt, self.bump().span)
+        } else {
+            (Card::One, name.span)
+        };
+        Ok(TypeExpr { name: name.text, card, span: name.span.to(end) })
     }
 
     /// ```text
@@ -501,25 +603,29 @@ impl<'a> Parser<'a> {
 
     /// `annotation: '[' target_atoms ']'` — captured verbatim.
     fn annotation(&mut self) -> Result<Annotation> {
-        let (text, span) = self.balanced("[", "]")?;
+        let (text, span, _) = self.balanced("[", "]")?;
         Ok(Annotation { text, span })
     }
 
-    /// `action: '{' target_atoms '}'` — captured verbatim.
+    /// `action: '{' target_atoms '}'` — captured verbatim. `expr` is filled in later,
+    /// once the whole file has been read and it is known whether an AST was declared.
     fn action(&mut self) -> Result<Action> {
-        let (text, span) = self.balanced("{", "}")?;
-        Ok(Action { text, span })
+        let (text, span, toks) = self.balanced("{", "}")?;
+        Ok(Action { text, toks, expr: None, span })
     }
 
-    /// Consume a bracketed region, returning the raw source between the delimiters.
+    /// Consume a bracketed region, returning the raw source between the delimiters and
+    /// the tokens it was made of.
     ///
     /// Depth is counted over *tokens*, so brackets appearing inside string literals in
     /// an action body do not confuse the matcher. The text is taken as a source slice
-    /// rather than re-assembled from tokens, which preserves the author's formatting and
-    /// gives milestone 4 an exact span to parse the action DSL from.
-    fn balanced(&mut self, open: &str, close: &str) -> Result<(String, Span)> {
+    /// rather than re-assembled from tokens, which preserves the author's formatting;
+    /// the tokens come back alongside it so the action DSL is parsed from the same
+    /// stream as everything else rather than re-lexed.
+    fn balanced(&mut self, open: &str, close: &str) -> Result<(String, Span, Vec<Token>)> {
         let open_tok = self.expect_op(open)?;
         let text_start = open_tok.span.end.offset;
+        let tok_start = self.pos;
 
         let mut depth = 1usize;
         loop {
@@ -543,9 +649,10 @@ impl<'a> Parser<'a> {
                                     format!("expected `{close}`, found `{}`", t.text),
                                 ));
                             }
+                            let inner = self.toks[tok_start..self.pos].to_vec();
                             self.bump();
                             let text = self.source[text_start..t.span.start.offset].trim();
-                            return Ok((text.to_string(), open_tok.span.to(t.span)));
+                            return Ok((text.to_string(), open_tok.span.to(t.span), inner));
                         }
                     }
                     self.bump();
@@ -563,8 +670,49 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// Parse every action body as the action DSL, including those in nested groups.
+fn parse_actions(rules: &mut [Rule]) -> Result<()> {
+    fn walk(alts: &mut [Alt]) -> Result<()> {
+        for alt in alts {
+            if let Some(action) = &mut alt.action {
+                action.expr = Some(crate::meta::action::parse(&action.toks, action.span)?);
+            }
+            for item in &mut alt.items {
+                walk_item(&mut item.item)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn walk_item(item: &mut Item) -> Result<()> {
+        match item {
+            Item::OptGroup(alts) => walk(alts),
+            Item::Opt(a) | Item::Repeat0(a) | Item::Repeat1(a) | Item::Forced(a) => walk_atom(a),
+            Item::Lookahead { atom, .. } => walk_atom(atom),
+            Item::Gather { sep, node } => {
+                walk_atom(sep)?;
+                walk_atom(node)
+            }
+            Item::Plain(a) => walk_atom(a),
+            Item::Cut => Ok(()),
+        }
+    }
+
+    fn walk_atom(atom: &mut Atom) -> Result<()> {
+        match &mut atom.kind {
+            AtomKind::Group(alts) => walk(alts),
+            _ => Ok(()),
+        }
+    }
+
+    for rule in rules {
+        walk(&mut rule.alts)?;
+    }
+    Ok(())
+}
+
 /// Strip quotes from a literal and resolve backslash escapes.
-fn unquote(raw: &str) -> String {
+pub(crate) fn unquote(raw: &str) -> String {
     let body = if raw.len() >= 6 && (raw.starts_with("'''") || raw.starts_with("\"\"\"")) {
         &raw[3..raw.len() - 3]
     } else if raw.len() >= 2 {
