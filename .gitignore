@@ -2,3 +2,4 @@
 .idea/
 /var
 /target
+__pycache__/

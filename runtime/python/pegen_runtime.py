@@ -12,10 +12,15 @@ the design:
   would be wrong: a rule built from `e*` returns `[]` on a legitimate match of zero
   items, and `if items:` would call that a failure. The blog series' walrus ladder gets
   away with `if (a := self.expr()):` only because its toy grammar has no such rule.
-* **A memo cache is passed as the dict itself.** Rust needs a function to reach the
-  field, because each rule's cache has that rule's own type; Python just hands over the
-  object.
+* **The rule decorators are decorators.** `@memo` and `@memo_left_rec` wrap the method
+  where the Rust backend has to emit a wrapper function per rule, because Rust has no
+  such syntax. This is the blog series' `@memoize` in its original form.
+
+A generated parser is expected to expose `self.s` (a `ParserState`) and, if any rule is
+memoised, `self._memo` (a dict).
 """
+
+import functools
 
 # A token's kind is the index of its declared type, or one of these. Negative so they
 # cannot collide with a declared type's index.
@@ -65,6 +70,58 @@ class Token:
 
     def __repr__(self):
         return f"Token({self.kind}, {self.text!r})"
+
+
+class Node:
+    """A generic parse tree node, for a grammar that declares no `ast { … }` block.
+
+    Leaves are `Token`s directly — Python needs no wrapper to hold one in a list, where
+    Rust's enum does.
+    """
+
+    __slots__ = ("name", "children")
+
+    def __init__(self, name, children):
+        self.name = name
+        self.children = children
+
+    def sexp(self):
+        return sexp(self)
+
+    def __repr__(self):
+        return sexp(self)
+
+
+def kind_name(kind):
+    """A token kind as the Rust runtime names it, so the two agree when diffed."""
+    if kind == ENDMARKER:
+        return "EndMarker"
+    if kind == LITERAL:
+        return "Literal"
+    return f"Type({kind})"
+
+
+def sexp(x):
+    """Render a generic tree compactly enough to assert on.
+
+    Character for character what the Rust runtime's `Node::sexp` produces, so the same
+    grammar over the same input can be diffed across the two backends.
+    """
+    if isinstance(x, Token):
+        # ENDMARKER carries no text; name it so the tree stays readable.
+        return f"<{kind_name(x.kind)}>" if x.text == "" else x.text
+    if not x.children:
+        return f"({x.name})"
+    return f"({x.name} {' '.join(sexp(c) for c in x.children)})"
+
+
+def node_repr(self):
+    """A compact repr for a generated AST class, shared rather than emitted per class.
+
+    The span is left out: it is on every node and says nothing about the shape.
+    """
+    fields = ", ".join(f"{s}={getattr(self, s)!r}" for s in self.__slots__ if s != "span")
+    return f"{type(self).__name__}({fields})"
 
 
 class ParseError(Exception):
@@ -145,57 +202,84 @@ class ParserState:
 # ---- rule decorators --------------------------------------------------------
 
 
-def memo(p, cache, raw):
-    """Blog-series `@memoize`, as a function taking the undecorated body."""
-    mark = p.s.mark()
-    hit = cache.get(mark)
-    if hit is not None:
-        end, res = hit
-        p.s.reset(end)
+def memo(func):
+    """Blog-series `@memoize`, as an actual decorator.
+
+    Python has these, so a decorated rule needs no wrapper of its own — where the Rust
+    backend emits a wrapper function per rule, this backend emits one line. The cache is
+    a single dict on the parser keyed by `(position, rule)`; per-rule maps buy nothing
+    here, since the key is a tuple either way.
+    """
+
+    @functools.wraps(func)
+    def wrapper(self):
+        key = (self.s.mark(), func)
+        hit = self._memo.get(key)
+        if hit is not None:
+            end, res = hit
+            self.s.reset(end)
+            return res
+        res = func(self)
+        self._memo[key] = (self.s.mark(), res)
         return res
-    res = raw()
-    cache[mark] = (p.s.mark(), res)
-    return res
+
+    return wrapper
 
 
-def memo_left_rec(p, cache, raw):
+def memo_left_rec(func):
     """Blog-series `@memoize_left_rec`: plant a failure seed so the recursive call
     terminates, then re-run the body until it stops consuming more input."""
-    mark = p.s.mark()
-    hit = cache.get(mark)
-    if hit is not None:
-        end, res = hit
-        p.s.reset(end)
-        return res
 
-    cache[mark] = (mark, None)
-    last, last_end = None, mark
-    while True:
-        p.s.reset(mark)
-        res = raw()
-        end = p.s.mark()
-        if res is None or end <= last_end:
-            break
-        last, last_end = res, end
-        cache[mark] = (last_end, last)
+    @functools.wraps(func)
+    def wrapper(self):
+        mark = self.s.mark()
+        key = (mark, func)
+        hit = self._memo.get(key)
+        if hit is not None:
+            end, res = hit
+            self.s.reset(end)
+            return res
 
-    p.s.reset(last_end)
-    return last
+        self._memo[key] = (mark, None)
+        last, last_end = None, mark
+        while True:
+            self.s.reset(mark)
+            res = func(self)
+            end = self.s.mark()
+            if res is None or end <= last_end:
+                break
+            last, last_end = res, end
+            self._memo[key] = (last_end, last)
+
+        self.s.reset(last_end)
+        return last
+
+    return wrapper
 
 
-def traced(name, p, raw):
-    """Trace bookkeeping around a rule. Only parsers generated with `--trace` call this."""
-    p.s.trace(">", name)
-    p.s.level += 1
-    try:
-        out = raw()
-    except ParseError:
-        p.s.level -= 1
-        p.s.trace("!", name, "error")
-        raise
-    p.s.level -= 1
-    p.s.trace("+" if out is not None else "-", name, "matched" if out is not None else "failed")
-    return out
+def traced(func):
+    """Trace bookkeeping around a rule. Only parsers generated with `--trace` use it.
+
+    Stacked outside `@memo`, so it reports the call the memo would have served — which
+    is the interesting part when reading a trace.
+    """
+
+    @functools.wraps(func)
+    def wrapper(self):
+        name = func.__name__.removeprefix("r_")
+        self.s.trace(">", name)
+        self.s.level += 1
+        try:
+            out = func(self)
+        except ParseError:
+            self.s.level -= 1
+            self.s.trace("!", name, "error")
+            raise
+        self.s.level -= 1
+        self.s.trace("+" if out is not None else "-", name, "matched" if out is not None else "failed")
+        return out
+
+    return wrapper
 
 
 # ---- tokeniser --------------------------------------------------------------

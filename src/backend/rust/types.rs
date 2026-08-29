@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use crate::ast::{Schema, Ty};
 pub use crate::backend::schema::Shape;
-use crate::backend::schema::{self, RuleTypes};
+use crate::backend::schema::{self, RuleTypes, camel};
 use crate::diag::{Diagnostic, Result};
 use crate::ir::{Ir, ItemKind, Rule};
 
@@ -35,7 +35,11 @@ impl<'a> Types<'a> {
             names.insert(d.name.clone(), rust);
         }
 
-        Ok(Types { schema, names, rules: RuleTypes::new(ir, schema)? })
+        Ok(Types {
+            schema,
+            names,
+            rules: RuleTypes::new(ir, schema)?,
+        })
     }
 
     pub fn shape(&self, decl: &str) -> Shape {
@@ -82,34 +86,16 @@ impl<'a> Types<'a> {
         }
     }
 }
-/// `expr_context` → `ExprContext`. Already-camel names are left alone.
-pub fn camel(name: &str) -> String {
-    let mut out = String::with_capacity(name.len());
-    let mut upper = true;
-    for c in name.chars() {
-        if c == '_' {
-            upper = true;
-        } else if upper {
-            out.extend(c.to_uppercase());
-            upper = false;
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
 /// Rust keywords that a raw identifier cannot rescue.
 const UNUSABLE: &[&str] = &["crate", "self", "Self", "super"];
 
 /// Every Rust keyword, so a field called `type` or `match` becomes `r#type`.
 const KEYWORDS: &[&str] = &[
-    "abstract", "as", "async", "await", "become", "box", "break", "const", "continue",
-    "crate", "do", "dyn", "else", "enum", "extern", "false", "final", "fn", "for", "if",
-    "gen", "impl", "in", "let", "loop", "macro", "match", "mod", "move", "mut", "override",
-    "priv", "pub", "ref", "return", "self", "static", "struct", "super", "trait", "true",
-    "try", "type", "typeof", "unsafe", "unsized", "use", "virtual", "where", "while",
-    "yield", "Self",
+    "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "crate",
+    "do", "dyn", "else", "enum", "extern", "false", "final", "fn", "for", "if", "gen", "impl",
+    "in", "let", "loop", "macro", "match", "mod", "move", "mut", "override", "priv", "pub", "ref",
+    "return", "self", "static", "struct", "super", "trait", "true", "try", "type", "typeof",
+    "unsafe", "unsized", "use", "virtual", "where", "while", "yield", "Self",
 ];
 
 /// A name safe to emit as a Rust identifier.

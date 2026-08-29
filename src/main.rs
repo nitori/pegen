@@ -14,6 +14,7 @@ usage:
     pegen dump-ir <grammar.peg>    print the flat, desugared IR
     pegen stats <grammar.peg>      summarise rule and alternative counts
     pegen gen-rust <grammar.peg>   generate a Rust parser on stdout
+    pegen gen-python <grammar.peg> generate a Python parser on stdout
 
 options:
     --trace                        emit tracing calls in the generated parser
@@ -81,8 +82,19 @@ fn run(cmd: &str, path: &str, source: &str, trace: bool) -> Result<String, Strin
         }
 
         "gen-rust" => {
-            let opts = pegen::backend::rust::Options { trace, ..Default::default() };
+            let opts = pegen::backend::rust::Options {
+                trace,
+                ..Default::default()
+            };
             pegen::generate_rust(source, &opts).map_err(render)
+        }
+
+        "gen-python" => {
+            let opts = pegen::backend::python::Options {
+                trace,
+                ..Default::default()
+            };
+            pegen::generate_python(source, &opts).map_err(render)
         }
 
         other => Err(format!("error: unknown command `{other}`\n\n{USAGE}")),
@@ -94,7 +106,12 @@ fn stats(ir: &pegen::Ir) -> String {
 
     let count = |k: RuleKind| ir.rules.iter().filter(|r| r.kind == k).count();
     let alts: usize = ir.rules.iter().map(|r| r.alts.len()).sum();
-    let items: usize = ir.rules.iter().flat_map(|r| &r.alts).map(|a| a.items.len()).sum();
+    let items: usize = ir
+        .rules
+        .iter()
+        .flat_map(|r| &r.alts)
+        .map(|a| a.items.len())
+        .sum();
     let actions = ir
         .rules
         .iter()

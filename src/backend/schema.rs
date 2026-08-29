@@ -118,17 +118,23 @@ impl<'a> Solver<'a> {
         Ok(match rule.kind {
             // `e*` and `e+` repeat their last item; `s.e+` is `e _loop0_M`, and the
             // element is the first item because the separator is dropped.
-            RuleKind::Loop0 | RuleKind::Loop1 => {
-                alt.items.last().and_then(|last| self.item(&last.kind)).map(Ty::list)
-            }
-            RuleKind::Gather => {
-                alt.items.first().and_then(|first| self.item(&first.kind)).map(Ty::list)
-            }
+            RuleKind::Loop0 | RuleKind::Loop1 => alt
+                .items
+                .last()
+                .and_then(|last| self.item(&last.kind))
+                .map(Ty::list),
+            RuleKind::Gather => alt
+                .items
+                .first()
+                .and_then(|first| self.item(&first.kind))
+                .map(Ty::list),
             // A group or `[ … ]`: whatever its alternatives produce, if they agree.
             RuleKind::Tmp => {
                 let mut common: Option<Ty> = None;
                 for alt in &rule.alts {
-                    let Some(ty) = self.alt(alt)? else { return Ok(None) };
+                    let Some(ty) = self.alt(alt)? else {
+                        return Ok(None);
+                    };
                     match &common {
                         None => common = Some(ty),
                         Some(prev) if *prev == ty => {}
@@ -145,7 +151,9 @@ impl<'a> Solver<'a> {
         let mut env: HashMap<&str, Ty> = HashMap::new();
         for item in &alt.items {
             if let Some(name) = &item.name {
-                let Some(ty) = self.item(&item.kind) else { return Ok(None) };
+                let Some(ty) = self.item(&item.kind) else {
+                    return Ok(None);
+                };
                 env.insert(name.as_str(), ty);
             }
         }
@@ -178,6 +186,31 @@ fn item_ty(kind: &ItemKind, known: &dyn Fn(usize) -> Option<Ty>) -> Option<Ty> {
     }
 }
 
+/// Whether an alternative contains a `~`, and so can commit part-way through.
+pub fn alt_has_cut(alt: &Alt) -> bool {
+    alt.items.iter().any(|i| matches!(i.kind, ItemKind::Cut))
+}
+
+/// `expr_context` → `ExprContext`. Already-camel names are left alone.
+///
+/// Shared because both targets so far want upper camel case for a type name; a target
+/// that does not can render its own.
+pub fn camel(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut upper = true;
+    for c in name.chars() {
+        if c == '_' {
+            upper = true;
+        } else if upper {
+            out.extend(c.to_uppercase());
+            upper = false;
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// The items an alternative could pass through when it has no action: its bindings if it
 /// has any, otherwise its rule references. The same rule the checker applies to the
 /// surface tree, restated over flat items.
@@ -186,5 +219,8 @@ pub fn passthrough(alt: &Alt) -> Vec<&Item> {
     if !named.is_empty() {
         return named;
     }
-    alt.items.iter().filter(|i| matches!(i.kind, ItemKind::Rule(_))).collect()
+    alt.items
+        .iter()
+        .filter(|i| matches!(i.kind, ItemKind::Rule(_)))
+        .collect()
 }

@@ -28,78 +28,15 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use crate::ast::Ty;
+use crate::backend::Bound;
+use crate::backend::notation::Notation;
+use crate::backend::schema::alt_has_cut;
+use crate::backend::tokens::{self, ENDMARKER, Tokens};
 use crate::diag::{Diagnostic, Result};
 use crate::ir::{Alt, Ir, ItemKind, Rule, RuleKind};
 use crate::regex::{self, Dfa};
 use action::{Binding, Compiler};
-use crate::backend::notation::Notation;
 use types::Types;
-/// Synthesised by the tokeniser rather than declared, so it is never in the table.
-const ENDMARKER: &str = "ENDMARKER";
-
-/// What a grammar gets when it declares no `tokens { … }` block, so that grammars
-/// written before the block existed still generate. Ordered: first match wins.
-const DEFAULT_TOKENS: &[(&str, &[&str])] = &[
-    ("NAME", &["[A-Za-z_][A-Za-z0-9_]*"]),
-    ("NUMBER", &[r"[0-9]+(\.[0-9]+)?"]),
-    ("STRING", &[r#""(?:[^"\\]|\\.)*""#, r"'(?:[^'\\]|\\.)*'"]),
-    ("skip", &[r"[ \t\r\n]+"]),
-];
-
-/// The token types of one grammar, with every pattern compiled to an automaton.
-///
-/// Rust has no regex in its standard library, so the alternatives are a crate dependency
-/// or a table. A table is also what a C backend will need, whereas a Python or JavaScript
-/// backend would skip this entirely and emit the pattern source for `re` / `RegExp`.
-/// Compiling here is this backend's answer, not the pipeline's.
-struct Tokens {
-    names: Vec<String>,
-    /// `(index into names, automaton)`, in declaration order.
-    patterns: Vec<(usize, Dfa)>,
-    skip: Vec<Dfa>,
-}
-
-impl Tokens {
-    fn new(ir: &Ir) -> Result<Tokens> {
-        let mut t = Tokens { names: Vec::new(), patterns: Vec::new(), skip: Vec::new() };
-        let fallback = ir.rule(ir.start).span;
-
-        if ir.tokens.is_empty() {
-            for (name, pats) in DEFAULT_TOKENS {
-                let dfas = pats
-                    .iter()
-                    .map(|p| regex::build(p, "", fallback))
-                    .collect::<Result<Vec<_>>>()?;
-                t.add(name, dfas);
-            }
-        } else {
-            for def in &ir.tokens {
-                let dfas = def
-                    .patterns
-                    .iter()
-                    .map(|p| regex::build(&p.regex, &p.flags, p.span))
-                    .collect::<Result<Vec<_>>>()?;
-                t.add(&def.name, dfas);
-            }
-        }
-        Ok(t)
-    }
-
-    fn add(&mut self, name: &str, dfas: Vec<Dfa>) {
-        if name == crate::ir::TokenDef::SKIP {
-            self.skip.extend(dfas);
-            return;
-        }
-        let idx = self.names.len();
-        self.names.push(name.to_string());
-        self.patterns.extend(dfas.into_iter().map(|d| (idx, d)));
-    }
-
-    /// Every automaton in emission order, so each gets a stable `DFA_n` name.
-    fn all(&self) -> impl Iterator<Item = &Dfa> {
-        self.patterns.iter().map(|(_, d)| d).chain(self.skip.iter())
-    }
-}
 
 /// Render one automaton as a `const` table.
 fn dfa_const(i: usize, dfa: &Dfa) -> String {
@@ -146,13 +83,20 @@ pub fn generate(ir: &Ir, opts: &Options) -> Result<String> {
         Some(schema) => Some(Types::new(ir, schema)?),
         None => None,
     };
-    Gen { ir, opts, tokens: Tokens::new(ir)?, types, out: String::new() }.run()
+    Gen {
+        ir,
+        opts,
+        tokens: Tokens::build(ir, regex::build)?,
+        types,
+        out: String::new(),
+    }
+    .run()
 }
 
 struct Gen<'a> {
     ir: &'a Ir,
     opts: &'a Options,
-    tokens: Tokens,
+    tokens: Tokens<Dfa>,
     /// Present exactly when the grammar declared an AST, which is what selects typed
     /// emission over the generic `Node` tree.
     types: Option<Types<'a>>,
@@ -170,7 +114,11 @@ struct Matcher {
 impl Matcher {
     /// The expression as an `Option<Node>`.
     fn call(&self) -> String {
-        if self.fallible { format!("{}?", self.expr) } else { self.expr.clone() }
+        if self.fallible {
+            format!("{}?", self.expr)
+        } else {
+            self.expr.clone()
+        }
     }
 }
 
@@ -252,7 +200,11 @@ pub struct Parsed {{
     /// Rules that need a memo cache: those asking for one, plus the left-recursive ones,
     /// which need somewhere to keep the seed whether or not the grammar asked.
     fn memoised(&self) -> Vec<&Rule> {
-        self.ir.rules.iter().filter(|r| r.memo || r.left_recursive).collect()
+        self.ir
+            .rules
+            .iter()
+            .filter(|r| r.memo || r.left_recursive)
+            .collect()
     }
 
     // ---- fixed scaffolding --------------------------------------------------
@@ -263,7 +215,10 @@ pub struct Parsed {{
         let start = &self.ir.rule(self.ir.start).name;
 
         let (node_import, tree_note) = if self.typed() {
-            ("", "Nodes are the types the grammar's `ast { … }` block declares, held in\n// the `Ast` arena at the end of this file.")
+            (
+                "",
+                "Nodes are the types the grammar's `ast { … }` block declares, held in\n// the `Ast` arena at the end of this file.",
+            )
         } else {
             (
                 " Node,",
@@ -354,11 +309,24 @@ impl {name} {{
     /// parser, not a wall of transition ranges. A target with declare-before-use rules
     /// would have to emit these first.
     fn token_tables(&mut self) {
-        let literals = self.punctuation_literals();
-        let token_names =
-            self.tokens.names.iter().map(|n| quote(n)).collect::<Vec<_>>().join(", ");
-        let dfas: String =
-            self.tokens.all().enumerate().map(|(i, d)| dfa_const(i, d)).collect();
+        let literals = tokens::punctuation_literals(self.ir)
+            .iter()
+            .map(|l| quote(l))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let token_names = self
+            .tokens
+            .names
+            .iter()
+            .map(|n| quote(n))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let dfas: String = self
+            .tokens
+            .all()
+            .enumerate()
+            .map(|(i, d)| dfa_const(i, d))
+            .collect();
         let token_patterns = self
             .tokens
             .patterns
@@ -436,45 +404,9 @@ const SKIP_PATTERNS: &[rt::Dfa] = &[{skip_patterns}];
         );
     }
 
-    /// Every punctuation literal the grammar mentions, longest first.
-    ///
-    /// Alphanumeric literals such as `'true'` are excluded: the tokeniser produces those
-    /// as identifiers, and matching them here would split `truthy` into `true` + `thy`.
-    fn punctuation_literals(&self) -> String {
-        let mut lits: Vec<&str> = Vec::new();
-        for rule in &self.ir.rules {
-            for alt in &rule.alts {
-                for item in &alt.items {
-                    collect_keywords(&item.kind, &mut lits);
-                }
-            }
-        }
-
-        lits.retain(|l| {
-            !l.is_empty() && !l.chars().next().unwrap().is_alphanumeric() && !l.starts_with('_')
-        });
-        lits.sort_unstable();
-        lits.dedup();
-        // Longest first, so the tokeniser's first match is the greediest one.
-        lits.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()));
-
-        lits.iter().map(|l| quote(l)).collect::<Vec<_>>().join(", ")
-    }
-
     /// Resolve a token name to its table index.
     fn token_index(&self, name: &str, rule: &Rule) -> Result<usize> {
-        if let Some(i) = self.tokens.names.iter().position(|n| n == name) {
-            return Ok(i);
-        }
-        let known = self.tokens.names.join(", ");
-        let mut d = Diagnostic::new(rule.span, format!("unknown token type `{name}`"));
-        if self.ir.tokens.is_empty() {
-            d = d.note(format!("this grammar declares no `tokens {{ … }}` block, so the \
-                                built-in set applies: {known}, {ENDMARKER}"));
-        } else {
-            d = d.note(format!("declared token types: {known}, {ENDMARKER}"));
-        }
-        Err(d)
+        self.tokens.index(name, rule, self.ir)
     }
 
     /// Rule names are prefixed to form method names.
@@ -499,9 +431,7 @@ const SKIP_PATTERNS: &[rt::Dfa] = &[{skip_patterns}];
             (true, _) => Some(format!(
                 "rt::memo_left_rec(_p, Self::{cache}, Self::{method}_body)"
             )),
-            (false, true) => {
-                Some(format!("rt::memo(_p, Self::{cache}, Self::{method}_body)"))
-            }
+            (false, true) => Some(format!("rt::memo(_p, Self::{cache}, Self::{method}_body)")),
             (false, false) => None,
         };
 
@@ -509,7 +439,11 @@ const SKIP_PATTERNS: &[rt::Dfa] = &[{skip_patterns}];
         // does not happen the rule is one function, and the split stays a signal that
         // this rule is memoised.
         let split = decorator.is_some() || self.opts.trace;
-        let body_fn = if split { format!("{method}_body") } else { method.clone() };
+        let body_fn = if split {
+            format!("{method}_body")
+        } else {
+            method.clone()
+        };
 
         if split {
             let call = match (&decorator, self.opts.trace) {
@@ -529,7 +463,10 @@ const SKIP_PATTERNS: &[rt::Dfa] = &[{skip_patterns}];
         }
 
         let ret = self.ret_ty(rule);
-        let _ = write!(self.out, "\n    fn {body_fn}(&mut self) -> PResult<{ret}> {{\n");
+        let _ = write!(
+            self.out,
+            "\n    fn {body_fn}(&mut self) -> PResult<{ret}> {{\n"
+        );
 
         match rule.kind {
             RuleKind::Loop0 | RuleKind::Loop1 => self.loop_body(rule)?,
@@ -560,7 +497,9 @@ const SKIP_PATTERNS: &[rt::Dfa] = &[{skip_patterns}];
                 // Every node built by this alternative shares its span: from the token
                 // the alternative started on to the last one it consumed.
                 let value = self.alt_value(rule, alt, &bound)?;
-                format!("            let _span = self.s.span_from(_mark);\n            return Ok(Some({value}));\n")
+                format!(
+                    "            let _span = self.s.span_from(_mark);\n            return Ok(Some({value}));\n"
+                )
             } else {
                 let children = self.build_children(&bound, rule, 3);
                 format!(
@@ -602,7 +541,13 @@ const SKIP_PATTERNS: &[rt::Dfa] = &[{skip_patterns}];
             let item = &alt.items[b.item];
             if let Some(name) = &item.name {
                 let ty = types.item(&item.kind);
-                env.insert(name.clone(), Binding { var: b.var.clone(), ty });
+                env.insert(
+                    name.clone(),
+                    Binding {
+                        var: b.var.clone(),
+                        ty,
+                    },
+                );
             }
         }
 
@@ -615,7 +560,10 @@ const SKIP_PATTERNS: &[rt::Dfa] = &[{skip_patterns}];
         let [one] = candidates.as_slice() else {
             return Err(Diagnostic::new(
                 alt.span,
-                format!("cannot tell what this alternative of `{}` produces", rule.name),
+                format!(
+                    "cannot tell what this alternative of `{}` produces",
+                    rule.name
+                ),
             )
             .note("give it an action, or bind the one item that is the result"));
         };
@@ -633,7 +581,11 @@ const SKIP_PATTERNS: &[rt::Dfa] = &[{skip_patterns}];
 
     /// `e*` and `e+`: repeat the single alternative until it stops matching.
     fn loop_body(&mut self, rule: &Rule) -> Result<()> {
-        debug_assert_eq!(rule.alts.len(), 1, "loop rules have exactly one alternative");
+        debug_assert_eq!(
+            rule.alts.len(),
+            1,
+            "loop rules have exactly one alternative"
+        );
         let alt = &rule.alts[0];
 
         let elem = match &self.types {
@@ -739,7 +691,11 @@ const SKIP_PATTERNS: &[rt::Dfa] = &[{skip_patterns}];
                          \n{pad}}};",
                         m.call()
                     );
-                    bound.push(Bound { var, optional: false, item: i });
+                    bound.push(Bound {
+                        var,
+                        optional: false,
+                        item: i,
+                    });
                 }
 
                 ItemKind::Lookahead { positive, inner } => {
@@ -761,7 +717,11 @@ const SKIP_PATTERNS: &[rt::Dfa] = &[{skip_patterns}];
                 ItemKind::Optional(inner) => {
                     let m = self.matcher(inner, rule)?;
                     let _ = writeln!(self.out, "{pad}let {var} = {};", m.call());
-                    bound.push(Bound { var, optional: true, item: i });
+                    bound.push(Bound {
+                        var,
+                        optional: true,
+                        item: i,
+                    });
                 }
 
                 other => {
@@ -771,7 +731,11 @@ const SKIP_PATTERNS: &[rt::Dfa] = &[{skip_patterns}];
                         "{pad}let Some({var}) = {} else {{ break 'alt{alt_idx}; }};",
                         m.call()
                     );
-                    bound.push(Bound { var, optional: false, item: i });
+                    bound.push(Bound {
+                        var,
+                        optional: false,
+                        item: i,
+                    });
                 }
             }
         }
@@ -793,7 +757,10 @@ const SKIP_PATTERNS: &[rt::Dfa] = &[{skip_patterns}];
         Ok(match kind {
             ItemKind::Rule(id) => {
                 let callee = self.method_name(self.ir.rule(*id));
-                Matcher { expr: format!("self.{callee}()"), fallible: true }
+                Matcher {
+                    expr: format!("self.{callee}()"),
+                    fallible: true,
+                }
             }
             ItemKind::Token(name) if name == ENDMARKER => tok("self.s.expect_end()".into()),
             ItemKind::Token(name) => {
@@ -840,7 +807,10 @@ const SKIP_PATTERNS: &[rt::Dfa] = &[{skip_patterns}];
 
         if bound.iter().all(|b| !b.optional) {
             let names: Vec<&str> = bound.iter().map(|b| b.var.as_str()).collect();
-            return format!("{pad}let _children: Vec<Node> = vec![{}];\n", names.join(", "));
+            return format!(
+                "{pad}let _children: Vec<Node> = vec![{}];\n",
+                names.join(", ")
+            );
         }
 
         let mut s = format!("{pad}let mut _children: Vec<Node> = Vec::new();\n");
@@ -870,32 +840,6 @@ const SKIP_PATTERNS: &[rt::Dfa] = &[{skip_patterns}];
     }
 }
 
-/// Whether an alternative contains a `~`, and so can commit part-way through.
-fn alt_has_cut(alt: &Alt) -> bool {
-    alt.items.iter().any(|i| matches!(i.kind, ItemKind::Cut))
-}
-
-struct Bound {
-    var: String,
-    optional: bool,
-    /// Index into the alternative's items, so the action compiler can find the binding
-    /// name and type. Lookahead items bind nothing, so this is not just a running count.
-    item: usize,
-}
-
 fn quote(s: &str) -> String {
     format!("{s:?}")
-}
-
-/// Collect every keyword literal reachable from an item, including through wrappers.
-fn collect_keywords<'a>(kind: &'a ItemKind, out: &mut Vec<&'a str>) {
-    match kind {
-        ItemKind::Keyword(k) => out.push(k),
-        ItemKind::Optional(inner) | ItemKind::Forced(inner) => collect_keywords(inner, out),
-        ItemKind::Lookahead { inner, .. } => collect_keywords(inner, out),
-        ItemKind::Rule(_)
-        | ItemKind::Token(_)
-        | ItemKind::SoftKeyword(_)
-        | ItemKind::Cut => {}
-    }
 }

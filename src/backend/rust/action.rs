@@ -11,9 +11,9 @@
 
 use std::collections::HashMap;
 
-use crate::ast::check::expr_ty;
 use crate::ast::Ty;
-use crate::backend::rust::types::{ident, Shape, Types};
+use crate::ast::check::expr_ty;
+use crate::backend::rust::types::{Shape, Types, ident};
 use crate::diag::{Diagnostic, Result};
 use crate::meta::cst::{Expr, ExprKind};
 
@@ -34,7 +34,12 @@ pub struct Compiler<'a> {
 
 impl<'a> Compiler<'a> {
     pub fn new(types: &'a Types<'a>, env: HashMap<String, Binding>, span_var: &str) -> Self {
-        Compiler { types, env, span_var: span_var.to_string(), uses: HashMap::new() }
+        Compiler {
+            types,
+            env,
+            span_var: span_var.to_string(),
+            uses: HashMap::new(),
+        }
     }
 
     /// Compile `e`, producing a value of type `want`.
@@ -47,7 +52,10 @@ impl<'a> Compiler<'a> {
 
     /// The bindings as types, for looking an expression's type up.
     fn tyenv(&self) -> HashMap<&str, Ty> {
-        self.env.iter().map(|(k, b)| (k.as_str(), b.ty.clone())).collect()
+        self.env
+            .iter()
+            .map(|(k, b)| (k.as_str(), b.ty.clone()))
+            .collect()
     }
 
     fn ty_of(&self, e: &Expr) -> Result<Ty> {
@@ -82,7 +90,9 @@ impl<'a> Compiler<'a> {
                 let out = match *inner {
                     Ty::Node(ref d) => {
                         let f = self.field_name(d, field, e)?;
-                        format!("{code}.iter().map(|_r| self.ast[*_r].{f}.clone()).collect::<Vec<_>>()")
+                        format!(
+                            "{code}.iter().map(|_r| self.ast[*_r].{f}.clone()).collect::<Vec<_>>()"
+                        )
                     }
                     Ty::Token if field == "text" => {
                         format!("{code}.iter().map(|_t| _t.text.clone()).collect::<Vec<_>>()")
@@ -124,7 +134,10 @@ impl<'a> Compiler<'a> {
                 let (hc, ht) = self.expr(head, &elem)?;
                 let hc = coerce(hc, &ht, &elem);
                 let (tc, tt) = self.expr(tail, want)?;
-                Ok((format!("{{ let mut _v = vec![{hc}]; _v.extend({tc}); _v }}"), tt))
+                Ok((
+                    format!("{{ let mut _v = vec![{hc}]; _v.extend({tc}); _v }}"),
+                    tt,
+                ))
             }
 
             // The left side is optional by construction, so this is the one place an
@@ -133,13 +146,14 @@ impl<'a> Compiler<'a> {
                 let (lc, _) = self.expr(l, &Ty::Opt(Box::new(want.clone())))?;
                 let (rc, rt) = self.expr(r, want)?;
                 let rc = coerce(rc, &rt, want);
-                Ok((format!("match {lc} {{ Some(_x) => _x, None => {rc} }}"), self.ty_of(e)?))
+                Ok((
+                    format!("match {lc} {{ Some(_x) => _x, None => {rc} }}"),
+                    self.ty_of(e)?,
+                ))
             }
 
             ExprKind::Str(s) => Ok((format!("{s:?}.to_string()"), Ty::Scalar("string"))),
-            ExprKind::Number(n) if n.contains('.') => {
-                Ok((format!("{n}f64"), Ty::Scalar("float")))
-            }
+            ExprKind::Number(n) if n.contains('.') => Ok((format!("{n}f64"), Ty::Scalar("float"))),
             ExprKind::Number(n) => Ok((format!("{n}i64"), Ty::Scalar("int"))),
             ExprKind::Bool(b) => Ok((b.to_string(), Ty::Scalar("bool"))),
         }
@@ -161,7 +175,10 @@ impl<'a> Compiler<'a> {
             .schema
             .variant(name)
             .expect("checked: a bare name is a binding or a field-less variant");
-        Ok((self.construct(&decl.name, &variant.name, &[], e)?, Ty::Node(decl.name.clone())))
+        Ok((
+            self.construct(&decl.name, &variant.name, &[], e)?,
+            Ty::Node(decl.name.clone()),
+        ))
     }
 
     fn apply(&self, name: &str, args: &[crate::meta::cst::Arg], e: &Expr) -> Result<(String, Ty)> {
@@ -189,7 +206,10 @@ impl<'a> Compiler<'a> {
             Ty::List(t) => (*t).clone(),
             other => other,
         };
-        Ok((format!("{code}.into_iter().flatten().collect::<Vec<_>>()"), inner))
+        Ok((
+            format!("{code}.into_iter().flatten().collect::<Vec<_>>()"),
+            inner,
+        ))
     }
 
     /// Build one node: a plain enum value, or an arena allocation returning a handle.
@@ -361,7 +381,11 @@ pub struct {name} {{
                         .fields
                         .iter()
                         .map(|f| {
-                            Ok(format!("{}: {}", ident(&f.name, "field", f.span)?, types.rust(&f.ty)))
+                            Ok(format!(
+                                "{}: {}",
+                                ident(&f.name, "field", f.span)?,
+                                types.rust(&f.ty)
+                            ))
                         })
                         .collect::<Result<Vec<_>>>()?
                         .join(", ");
@@ -436,7 +460,10 @@ pub fn check_arena_fields(types: &Types) -> Result<()> {
         if let Some(other) = seen.insert(field.clone(), &decl.name) {
             return Err(Diagnostic::new(
                 decl.span,
-                format!("`{}` and `{other}` would share the arena slot `{field}`", decl.name),
+                format!(
+                    "`{}` and `{other}` would share the arena slot `{field}`",
+                    decl.name
+                ),
             ));
         }
     }

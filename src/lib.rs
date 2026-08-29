@@ -55,3 +55,9 @@ pub fn generate_rust(source: &str, opts: &backend::rust::Options) -> Result<Stri
     let ir = compile(source)?;
     backend::rust::generate(&ir, opts)
 }
+
+/// Compile a grammar file and generate a Python parser for it.
+pub fn generate_python(source: &str, opts: &backend::python::Options) -> Result<String> {
+    let ir = compile(source)?;
+    backend::python::generate(&ir, opts)
+}

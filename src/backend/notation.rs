@@ -47,7 +47,11 @@ impl<'a> Notation<'a> {
 
     /// An alternative rebuilt from its desugared items, for the rules nobody wrote.
     pub fn items(&self, alt: &Alt) -> String {
-        alt.items.iter().map(|i| self.item(i)).collect::<Vec<_>>().join(" ")
+        alt.items
+            .iter()
+            .map(|i| self.item(i))
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     fn item(&self, item: &Item) -> String {
@@ -117,6 +121,10 @@ impl<'a> Notation<'a> {
     }
 
     fn alts(&self, rule: &Rule) -> String {
-        rule.alts.iter().map(|a| self.items(a)).collect::<Vec<_>>().join(" | ")
+        rule.alts
+            .iter()
+            .map(|a| self.items(a))
+            .collect::<Vec<_>>()
+            .join(" | ")
     }
 }
