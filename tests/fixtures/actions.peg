@@ -6,10 +6,12 @@
 # little record language rather than nonsense, but nothing generates a parser from it;
 # the point is that the checker accepts all of it.
 
-tokens {
-    NAME   = /[A-Za-z_][A-Za-z0-9_]*/
-    NUMBER = /[0-9]+/
-    skip   = /[ \t\r\n]+/
+lexer {
+    tokens {
+        NAME   = /[A-Za-z_][A-Za-z0-9_]*/
+        NUMBER = /[0-9]+/
+        skip   = /[ \t\r\n]+/
+    }
 }
 
 ast {

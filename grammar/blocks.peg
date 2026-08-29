@@ -1,0 +1,67 @@
+# An indentation-delimited language — the milestone 7 target.
+#
+# Small on purpose. What it exists to exercise is the *tokeniser*, not the parser: nested
+# suites, blank and comment lines that must not disturb the indent stack, and a bracketed
+# construct that may span lines because `brackets` suppresses layout inside it.
+#
+# The shape is Python's, since that is the family Axis B was designed for: a header ends
+# in `:`, and the suite is whatever follows at a deeper indentation.
+
+# Everything lexical, in one block. `indents` names a dialect rather than setting knobs,
+# because a name has a reference implementation to be checked against; it is what
+# produces NEWLINE, INDENT and DEDENT, which are never declared below, since declaring a
+# token the tokeniser synthesises would be claiming to match it with a pattern.
+#
+# Note what is *absent* from `skip`: a newline. `indents` owns line structure, and a skip
+# pattern that swallowed `\n` would eat the very thing the indent stack is built from —
+# so the generator refuses one.
+lexer {
+    indents  = python3
+    brackets = "()[]"
+
+    tokens {
+        NAME   = /[A-Za-z_][A-Za-z0-9_]*/
+        NUMBER = /[0-9]+/
+        skip   = /[ \t\r]+/ | /#[^\n]*/
+    }
+}
+
+ast {
+    stmt = Expr(expr value)
+         | If(expr test, stmt* body)
+         | While(expr test, stmt* body)
+
+    expr = Num(string value)
+         | Name(string id)
+         | Call(expr func, expr* args)
+         | List(expr* items)
+}
+
+start[stmt*]: a=statements ENDMARKER { a }
+
+statements[stmt*]: a=statement+ { a }
+
+statement[stmt]:
+    | compound
+    | a=expr NEWLINE { Expr(value: a) }
+
+# `&&` on the suite: once the header's `:` and NEWLINE are past, nothing else can explain
+# the input, so a missing INDENT is an error rather than a backtrack.
+compound[stmt]:
+    | 'if' a=expr ':' b=suite { If(test: a, body: b) }
+    | 'while' a=expr ':' b=suite { While(test: a, body: b) }
+
+suite[stmt*]: NEWLINE INDENT a=statements &&DEDENT { a }
+
+# Both of these span lines freely: `brackets` suppresses NEWLINE inside them, which is
+# what lets an argument list or a literal be written across several lines.
+expr[expr]:
+    | a=atom '(' b=[args] ')' { Call(func: a, args: b ?? []) }
+    | atom
+
+args[expr*]: a=','.expr+ { a }
+
+atom[expr]:
+    | '[' a=[args] ']' { List(items: a ?? []) }
+    | a=NUMBER { Num(value: a.text) }
+    | a=NAME { Name(id: a.text) }

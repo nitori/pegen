@@ -13,7 +13,10 @@ pub struct Grammar {
     /// source rather than reconstruct it.
     pub source: String,
     pub metas: Vec<Meta>,
-    /// Empty when the grammar declares no `tokens { … }` block, which selects the
+    /// Empty when the grammar declares no `lexer { … }` block, which is what leaves the
+    /// tokeniser stateless.
+    pub lexer: Vec<LexerDecl>,
+    /// Empty when the `lexer { … }` block declares no `tokens { … }`, which selects the
     /// built-in token set.
     pub tokens: Vec<TokenDef>,
     /// Empty when the grammar declares no `ast { … }` block, which is what makes action
@@ -21,6 +24,38 @@ pub struct Grammar {
     pub ast: Vec<AstDecl>,
     pub rules: Vec<Rule>,
     pub span: Span,
+}
+
+/// One flag of a `lexer { … }` block — a structural mode (`PLAN.md` §3, Axis B).
+///
+/// These are stateful algorithms rather than patterns, which is why they are declared
+/// as named dialects and implemented by hand in each runtime.
+#[derive(Clone, Debug)]
+pub enum LexerDecl {
+    /// `indents = python3` — the dialect name as written, resolved when desugaring.
+    Indents { dialect: String, span: Span },
+    /// `strings = json`
+    Strings { dialect: String, span: Span },
+    /// `brackets = "()[]{}"`
+    Brackets { pairs: Vec<(char, char)>, span: Span },
+}
+
+impl LexerDecl {
+    pub fn span(&self) -> Span {
+        match self {
+            LexerDecl::Indents { span, .. }
+            | LexerDecl::Strings { span, .. }
+            | LexerDecl::Brackets { span, .. } => *span,
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            LexerDecl::Indents { .. } => "indents",
+            LexerDecl::Strings { .. } => "strings",
+            LexerDecl::Brackets { .. } => "brackets",
+        }
+    }
 }
 
 /// One line of a `tokens { … }` block: `NAME = /re/ | /re2/i`.

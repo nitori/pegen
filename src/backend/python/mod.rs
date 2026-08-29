@@ -114,6 +114,12 @@ impl Backend for Python<'_> {
         // Only what the emitted code names: Python has no `#[allow]` to wave an unused
         // import away.
         let mut imports = vec!["ParseError", "ParserState", "TokenTable", "tokenize"];
+        if ir.lexer.layout.is_some() {
+            imports.push("Layout");
+        }
+        if ir.lexer.strings.is_some() {
+            imports.push("Cook");
+        }
         match self.typed {
             true => {
                 imports.push("node_repr");
@@ -199,6 +205,39 @@ class {name}:
             .map(|p| format!("    re.compile({}),\n", py_str(p)))
             .collect();
 
+        let layout = match &t.layout {
+            None => "None".to_string(),
+            Some(l) => format!(
+                "Layout({}, {}, {}, {})",
+                l.tab, l.newline, l.indent, l.dedent
+            ),
+        };
+        let brackets = t
+            .brackets
+            .iter()
+            .map(|(o, c)| {
+                format!("({}, {})", py_str(&o.to_string()), py_str(&c.to_string()))
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let cook = t
+            .cook
+            .iter()
+            .map(|(k, c)| {
+                let simple = c
+                    .simple
+                    .iter()
+                    .map(|(f, t)| {
+                        format!("{}: {}", py_str(&f.to_string()), py_str(&t.to_string()))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let hex4 = if c.hex4 { "True" } else { "False" };
+                format!("({k}, Cook({{{simple}}}, {hex4}))")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+
         format!(
             "
 
@@ -222,7 +261,18 @@ TOKEN_PATTERNS = [
 SKIP_PATTERNS = [
 {skip}]
 
-TABLE = TokenTable(TOKEN_NAMES, TOKEN_PATTERNS, SKIP_PATTERNS, LITERALS)
+# Axis B: the stateful half, which is an algorithm the runtime implements by hand rather
+# than a table it interprets.
+LAYOUT = {layout}
+BRACKETS = [{brackets}]
+
+# `(kind, escapes)` for the types a string dialect supplied. Parameters, not code: a
+# second dialect in the family changes this table and nothing else.
+COOK = [{cook}]
+
+TABLE = TokenTable(
+    TOKEN_NAMES, TOKEN_PATTERNS, SKIP_PATTERNS, LITERALS, LAYOUT, BRACKETS, COOK
+)
 "
         )
     }

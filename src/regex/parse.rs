@@ -57,6 +57,28 @@ fn unsupported(span: Span, pattern: &str, what: &str) -> Diagnostic {
     )
 }
 
+/// Whether `\n` is reachable anywhere in what this pattern matches.
+///
+/// Walks the `Hir` rather than testing candidate strings, so a newline hidden inside a
+/// range such as `[\x00-\x7f]` is still found.
+pub fn contains_newline(hir: &Hir) -> bool {
+    match hir.kind() {
+        HirKind::Empty | HirKind::Look(_) => false,
+        HirKind::Literal(lit) => lit.0.contains(&b'\n'),
+        HirKind::Class(hir::Class::Unicode(c)) => {
+            c.ranges().iter().any(|r| r.start() <= '\n' && '\n' <= r.end())
+        }
+        HirKind::Class(hir::Class::Bytes(c)) => {
+            c.ranges().iter().any(|r| r.start() <= b'\n' && b'\n' <= r.end())
+        }
+        HirKind::Repetition(rep) => rep.max != Some(0) && contains_newline(&rep.sub),
+        HirKind::Capture(cap) => contains_newline(&cap.sub),
+        HirKind::Concat(items) | HirKind::Alternation(items) => {
+            items.iter().any(contains_newline)
+        }
+    }
+}
+
 fn check(hir: &Hir, span: Span, pattern: &str) -> Result<()> {
     match hir.kind() {
         HirKind::Empty | HirKind::Literal(_) => {}

@@ -83,15 +83,89 @@ pub fn desugar(grammar: &cst::Grammar) -> Result<Ir> {
     rules.extend(d.synth);
     debug_assert!(rules.iter().enumerate().all(|(i, r)| r.id.0 == i));
 
+    let lexer = lexer(grammar)?;
+    let tokens = tokens(grammar)?;
+    check_lexer(&lexer, &tokens)?;
+
     // The schema is attached by `crate::compile`, which is where checking happens.
     Ok(Ir {
         source: grammar.source.clone(),
         metas,
-        tokens: tokens(grammar)?,
+        lexer,
+        tokens,
         rules,
         start,
         schema: None,
     })
+}
+
+/// Fold the `lexer { … }` entries into the configuration a backend reads.
+fn lexer(grammar: &cst::Grammar) -> Result<ir::Lexer> {
+    let mut out = ir::Lexer::default();
+    for decl in &grammar.lexer {
+        match decl {
+            cst::LexerDecl::Indents { dialect, span } => {
+                let d = crate::dialect::indents(dialect)
+                    .expect("the parser rejects an unknown dialect");
+                out.layout = Some(ir::Layout { tab: d.tab, span: *span });
+            }
+            cst::LexerDecl::Strings { dialect, .. } => {
+                out.strings = Some(
+                    crate::dialect::strings(dialect)
+                        .expect("the parser rejects an unknown dialect"),
+                );
+            }
+            cst::LexerDecl::Brackets { pairs, .. } => out.brackets = pairs.clone(),
+        }
+    }
+    Ok(out)
+}
+
+/// What `layout` demands of the token declarations around it.
+fn check_lexer(lexer: &ir::Lexer, tokens: &[ir::TokenDef]) -> Result<()> {
+    if let Some(strings) = &lexer.strings
+        && let Some(def) = tokens.iter().find(|d| d.name == strings.token)
+    {
+        return Err(Diagnostic::new(
+            def.span,
+            format!("`{}` is supplied by `strings` and cannot be declared", strings.token),
+        )
+        .note("the dialect owns the pattern and the escapes together"));
+    }
+
+    let Some(layout) = &lexer.layout else {
+        return Ok(());
+    };
+
+    for def in tokens {
+        if let Some(reserved) = ir::LAYOUT_TOKENS.iter().find(|n| **n == def.name) {
+            return Err(Diagnostic::new(
+                def.span,
+                format!("`{reserved}` is emitted by `indents` and cannot be declared"),
+            )
+            .note("remove the declaration; the token type exists either way"));
+        }
+
+        // A skip pattern that swallows `\n` would eat the line structure the indent
+        // stack is built from, and the parse error would surface far from its cause.
+        if !def.is_skip() {
+            continue;
+        }
+        for pattern in &def.patterns {
+            if crate::regex::matches_newline(&pattern.regex, &pattern.flags, pattern.span)? {
+                return Err(Diagnostic::new(
+                    pattern.span,
+                    "a `skip` pattern cannot match a newline when `indents` is declared",
+                )
+                .note("`indents` owns line structure; drop `\\n` from the pattern")
+                .note(format!(
+                    "declared at {}:{}",
+                    layout.span.start.line, layout.span.start.col
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 struct Desugar<'a> {

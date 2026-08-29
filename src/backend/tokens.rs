@@ -18,6 +18,19 @@ pub const DEFAULT_TOKENS: &[(&str, &[&str])] = &[
     ("skip", &[r"[ \t\r\n]+"]),
 ];
 
+/// What `layout` needs at runtime: its parameters, and the kind indices it emits.
+///
+/// The indices are decided here rather than per backend for the same reason the rest of
+/// this module is shared — two answers would let the targets disagree about what a token
+/// stream means.
+pub struct LayoutTable {
+    pub tab: u32,
+    /// Indices into [`Tokens::names`], in [`crate::ir::LAYOUT_TOKENS`] order.
+    pub newline: usize,
+    pub indent: usize,
+    pub dedent: usize,
+}
+
 /// The token types of one grammar. `P` is whatever a pattern becomes for this target.
 pub struct Tokens<P> {
     pub names: Vec<String>,
@@ -25,6 +38,13 @@ pub struct Tokens<P> {
     pub patterns: Vec<(usize, P)>,
     /// Patterns whose matches are discarded: whitespace, comments.
     pub skip: Vec<P>,
+    /// Present exactly when the grammar declared `layout`.
+    pub layout: Option<LayoutTable>,
+    /// Delimiter pairs whose nesting depth suppresses layout.
+    pub brackets: Vec<(char, char)>,
+    /// `(index into names, escapes to resolve)` for token types whose text has a value
+    /// distinct from its match.
+    pub cook: Vec<(usize, crate::dialect::Cook)>,
 }
 
 impl<P> Tokens<P> {
@@ -34,6 +54,9 @@ impl<P> Tokens<P> {
             names: Vec::new(),
             patterns: Vec::new(),
             skip: Vec::new(),
+            layout: None,
+            brackets: ir.lexer.brackets.clone(),
+            cook: Vec::new(),
         };
         let fallback = ir.rule(ir.start).span;
 
@@ -54,6 +77,28 @@ impl<P> Tokens<P> {
                     .collect::<Result<Vec<_>>>()?;
                 t.add(&def.name, built);
             }
+        }
+
+        // Appended like the layout names, and for the same reason. Nothing else can
+        // start with its opening quote, so trying it after the declared patterns is
+        // indistinguishable from trying it first.
+        if let Some(strings) = &ir.lexer.strings {
+            let idx = t.names.len();
+            t.add(strings.token, vec![compile(strings.pattern, "", fallback)?]);
+            t.cook.push((idx, strings.cook));
+        }
+
+        // Appended after the declared types, so adding `layout` to a grammar leaves
+        // every existing index where it was.
+        if let Some(layout) = &ir.lexer.layout {
+            let base = t.names.len();
+            t.names.extend(crate::ir::LAYOUT_TOKENS.iter().map(|n| n.to_string()));
+            t.layout = Some(LayoutTable {
+                tab: layout.tab,
+                newline: base,
+                indent: base + 1,
+                dedent: base + 2,
+            });
         }
         Ok(t)
     }

@@ -84,7 +84,7 @@ impl Parser {
 
         // a=STRING
         'alt2: {
-            let Some(v0) = self.s.expect_kind(0 /* STRING */) else { break 'alt2; };
+            let Some(v0) = self.s.expect_kind(2 /* STRING */) else { break 'alt2; };
             let _span = self.s.span_from(_mark);
             return Ok(Some({ let _f0 = v0.value().to_string(); self.ast.alloc_value(Value { kind: ValueKind::Str { value: _f0 }, span: _span }) }));
         }
@@ -92,7 +92,7 @@ impl Parser {
 
         // a=NUMBER
         'alt3: {
-            let Some(v0) = self.s.expect_kind(1 /* NUMBER */) else { break 'alt3; };
+            let Some(v0) = self.s.expect_kind(0 /* NUMBER */) else { break 'alt3; };
             let _span = self.s.span_from(_mark);
             return Ok(Some({ let _f0 = v0.value().to_string(); self.ast.alloc_value(Value { kind: ValueKind::Num { value: _f0 }, span: _span }) }));
         }
@@ -157,7 +157,7 @@ impl Parser {
 
         // k=STRING ':' v=value
         'alt0: {
-            let Some(v0) = self.s.expect_kind(0 /* STRING */) else { break 'alt0; };
+            let Some(v0) = self.s.expect_kind(2 /* STRING */) else { break 'alt0; };
             let Some(v1) = self.s.expect_literal(":") else { break 'alt0; };
             let Some(v2) = self.r_value()? else { break 'alt0; };
             let _span = self.s.span_from(_mark);
@@ -421,13 +421,18 @@ impl Parsed {
 const LITERALS: &[&str] = &[",", ":", "[", "]", "{", "}"];
 
 /// Token types, in declaration order — the index is the kind generated code matches on.
-const TOKEN_NAMES: &[&str] = &["STRING", "NUMBER", "NAME"];
+const TOKEN_NAMES: &[&str] = &["NUMBER", "NAME", "STRING"];
 
-const TABLE: rt::TokenTable = rt::TokenTable {
+/// Public so a consumer can tokenise without parsing — editor tooling, and the test that
+/// checks this table against the hand-written bootstrap lexer.
+pub const TABLE: rt::TokenTable = rt::TokenTable {
     names: TOKEN_NAMES,
     patterns: TOKEN_PATTERNS,
     skip: SKIP_PATTERNS,
     literals: LITERALS,
+    layout: None,
+    brackets: &[],
+    cook: &[(2, rt::Cook { simple: &[('"', '"'), ('\\', '\\'), ('/', '/'), ('b', '\u{8}'), ('f', '\u{c}'), ('n', '\n'), ('r', '\r'), ('t', '\t')], hex4: true })],
 };
 
 /// `(kind, automaton)`. First match wins, so order is significant.
@@ -439,6 +444,21 @@ const SKIP_PATTERNS: &[rt::Dfa] = &[rt::Dfa { states: DFA_3 }];
 // Each pattern compiled to a DFA by the generator. The runtime walks these and never
 // sees a regex, which is what keeps the token definitions portable data.
 const DFA_0: &[rt::DfaState] = &[
+    rt::DfaState { transitions: &[(45, 45, 1), (48, 48, 2), (49, 57, 3)], accepting: false },
+    rt::DfaState { transitions: &[(48, 48, 2), (49, 57, 3)], accepting: false },
+    rt::DfaState { transitions: &[(46, 46, 4), (69, 69, 5), (101, 101, 5)], accepting: true },
+    rt::DfaState { transitions: &[(46, 46, 4), (48, 57, 3), (69, 69, 5), (101, 101, 5)], accepting: true },
+    rt::DfaState { transitions: &[(48, 57, 6)], accepting: false },
+    rt::DfaState { transitions: &[(43, 43, 7), (45, 45, 7), (48, 57, 8)], accepting: false },
+    rt::DfaState { transitions: &[(48, 57, 6), (69, 69, 5), (101, 101, 5)], accepting: true },
+    rt::DfaState { transitions: &[(48, 57, 8)], accepting: false },
+    rt::DfaState { transitions: &[(48, 57, 8)], accepting: true },
+];
+const DFA_1: &[rt::DfaState] = &[
+    rt::DfaState { transitions: &[(65, 90, 1), (95, 95, 1), (97, 122, 1)], accepting: false },
+    rt::DfaState { transitions: &[(48, 57, 1), (65, 90, 1), (95, 95, 1), (97, 122, 1)], accepting: true },
+];
+const DFA_2: &[rt::DfaState] = &[
     rt::DfaState { transitions: &[(34, 34, 1)], accepting: false },
     rt::DfaState { transitions: &[(32, 33, 1), (34, 34, 2), (35, 91, 1), (92, 92, 3), (93, 127, 1), (194, 223, 4), (224, 224, 5), (225, 236, 6), (237, 237, 7), (238, 239, 6), (240, 240, 8), (241, 243, 9), (244, 244, 10)], accepting: false },
     rt::DfaState { transitions: &[], accepting: true },
@@ -450,21 +470,6 @@ const DFA_0: &[rt::DfaState] = &[
     rt::DfaState { transitions: &[(144, 191, 6)], accepting: false },
     rt::DfaState { transitions: &[(128, 191, 6)], accepting: false },
     rt::DfaState { transitions: &[(128, 143, 6)], accepting: false },
-];
-const DFA_1: &[rt::DfaState] = &[
-    rt::DfaState { transitions: &[(45, 45, 1), (48, 48, 2), (49, 57, 3)], accepting: false },
-    rt::DfaState { transitions: &[(48, 48, 2), (49, 57, 3)], accepting: false },
-    rt::DfaState { transitions: &[(46, 46, 4), (69, 69, 5), (101, 101, 5)], accepting: true },
-    rt::DfaState { transitions: &[(46, 46, 4), (48, 57, 3), (69, 69, 5), (101, 101, 5)], accepting: true },
-    rt::DfaState { transitions: &[(48, 57, 6)], accepting: false },
-    rt::DfaState { transitions: &[(43, 43, 7), (45, 45, 7), (48, 57, 8)], accepting: false },
-    rt::DfaState { transitions: &[(48, 57, 6), (69, 69, 5), (101, 101, 5)], accepting: true },
-    rt::DfaState { transitions: &[(48, 57, 8)], accepting: false },
-    rt::DfaState { transitions: &[(48, 57, 8)], accepting: true },
-];
-const DFA_2: &[rt::DfaState] = &[
-    rt::DfaState { transitions: &[(65, 90, 1), (95, 95, 1), (97, 122, 1)], accepting: false },
-    rt::DfaState { transitions: &[(48, 57, 1), (65, 90, 1), (95, 95, 1), (97, 122, 1)], accepting: true },
 ];
 const DFA_3: &[rt::DfaState] = &[
     rt::DfaState { transitions: &[(9, 10, 1), (13, 13, 1), (32, 32, 1)], accepting: false },

@@ -134,12 +134,14 @@ regex question, not a generator question, and a grammar wanting three numeric to
 types simply declares three.
 
 ```
-tokens {
-    INT      = /[0-9](_?[0-9])*/
-    FLOAT    = /[0-9]*\.[0-9]+([eE][+-]?[0-9]+)?/   # allows .1
-    IMAGINARY= /{FLOAT}[jJ]/
-    NAME     = /[A-Za-z_][A-Za-z0-9_]*/
-    skip     = /[ \t]+/ | /#[^\n]*/
+lexer {
+    tokens {
+        INT      = /[0-9](_?[0-9])*/
+        FLOAT    = /[0-9]*\.[0-9]+([eE][+-]?[0-9]+)?/   # allows .1
+        IMAGINARY= /{FLOAT}[jJ]/
+        NAME     = /[A-Za-z_][A-Za-z0-9_]*/
+        skip     = /[ \t]+/ | /#[^\n]*/
+    }
 }
 ```
 
@@ -194,6 +196,25 @@ matching *strategy* rather than a language), `(a*)*` (harmless to a DFA, catastr
 a backtracking engine a target might use), and repeat counts above 256. None is needed to
 describe a token.
 
+#### A pattern says where a token ends, not what it means
+
+A regex can match `"a\nb"` — an escaped quote never terminates it, since `\\.` consumes
+the pair — but no regex can turn `\n` into a newline. That is computation, and it is the
+second half of what a string type is.
+
+So a **string dialect supplies both**: `strings = json` contributes the `STRING` token
+*and* the escapes that give its text a value. Declaring the token yourself is refused,
+because the pattern and the escapes are halves of one thing and letting them drift apart
+is the whole failure mode. It is the same mechanism `indents` uses to contribute
+`NEWLINE`/`INDENT`/`DEDENT`.
+
+Cooking runs at tokenise time rather than in `Token::value()`, since a bad escape is a
+lexical error that wants a position, and a `value()` accessor cannot fail. What each
+runtime holds is one algorithm reading a table — `Cook { simple, hex4 }` — not one
+function per dialect, so a second dialect in the family is a row and no target code.
+This is Axis A's discipline applied one level up: the decision is shared, the spelling is
+per target.
+
 ### Axis B — structural modes (small closed set, implemented per target)
 
 These are stateful algorithms, not regexes. There are only three, and they are the only
@@ -201,9 +222,9 @@ things a new target must implement by hand:
 
 | Mode | Emits | Covers |
 |---|---|---|
-| `layout` | `INDENT`, `DEDENT`, `NEWLINE` | Python, Haskell, YAML-ish |
+| `indents` | `INDENT`, `DEDENT`, `NEWLINE` | Python, Haskell, YAML-ish |
 | `brackets` | suppresses `NEWLINE` inside `()[]{}`| almost every language |
-| `modes` | a lexer mode stack | f-strings, heredocs, template literals, regex literals, Ruby/Scala interpolation |
+| `modes` | a lexer mode stack | f-strings, heredocs, template literals, regex literals, XML tags, Ruby/Scala interpolation |
 
 The third is the important unification: **f-strings are not a special feature, they are
 an instance of a lexer mode stack.** CPython's `FSTRING_START` / `FSTRING_MIDDLE` /
@@ -212,6 +233,53 @@ mechanism buys interpolation for every language that has it.
 
 Layout should be parameterised rather than hardcoded to Python — at minimum whether a
 block opener is required (`:` in Python) or inferred (YAML), and the tab policy.
+
+#### As built at milestone 7
+
+`indents` and `brackets` only; the mode stack is deferred until a grammar in the tree
+needs it, on the same reasoning §8 gives for the backend trait. Its consumers are nearer
+than this section first assumed, though: besides f-strings and heredocs, `meta.peg` needs
+it at milestone 8 for a regex literal recognised only after `=` or `|`, and any tag
+language needs it to switch modes at `<tagname`.
+
+A grammar declares them in a `lexer { … }` block, which owns everything lexical — the
+stateful dialects and the patterns they run beside:
+
+```
+lexer {
+    indents  = python3
+    brackets = "()[]"
+
+    tokens {
+        NAME = /[A-Za-z_][A-Za-z0-9_]*/
+        skip = /[ \t\r]+/
+    }
+}
+```
+
+Three decisions worth recording:
+
+- **`indents` names a dialect rather than setting parameters.** A name has an oracle —
+  "is `python3` right?" is answered by running CPython and comparing — where a knob
+  combination describes a language nobody specified, so there is nothing to be correct
+  against (`tokenizer.md` §5). The tab width is part of what the name *means*. The
+  `opener` this section asks for was left out for the same kind of reason: CPython's
+  tokeniser never consults the `:` — `INDENT`/`DEDENT` come purely from column changes,
+  and the grammar handles the colon — so there is no reference behaviour to copy.
+- **`NEWLINE`, `INDENT` and `DEDENT` are reserved and appended** after the declared token
+  types. Appending rather than prepending means adding `indents` to an existing grammar
+  moves no index. They carry no pattern, since the algorithm emits them.
+- **A `skip` pattern that can match a newline is refused** when `indents` is declared. Every
+  grammar written before this used `skip = /[ \t\r\n]+/`, which would swallow the very
+  line structure the indent stack is built from — and the resulting parse error would
+  surface a long way from its cause. The check walks the pattern's `Hir`, so a newline
+  hidden inside `[\x00-\x20]` is caught too.
+
+The algorithm is hand-written in each runtime, as this section always intended. That makes
+correlated error the likely failure rather than divergence — the Python copy was ported
+from the Rust one, so the differential harness would happily agree on two identical
+mistakes. It is therefore also checked against `meta::lexer`, the bootstrap lexer, which
+is an independent implementation that predates both.
 
 ---
 

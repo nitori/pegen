@@ -42,18 +42,19 @@ class Span:
 
 
 class Token:
-    __slots__ = ("kind", "text", "start", "end")
+    __slots__ = ("kind", "text", "cooked", "start", "end")
 
-    def __init__(self, kind, text, start, end):
+    def __init__(self, kind, text, start, end, cooked=None):
         self.kind = kind
         self.text = text
+        self.cooked = cooked
         self.start = start
         self.end = end
 
     @property
     def value(self):
-        """Identical to `text` while no token type cooks its match."""
-        return self.text
+        """What an action sees: the resolved text for a cooked type, else the match."""
+        return self.text if self.cooked is None else self.cooked
 
     def span(self):
         return Span(self.start, self.end)
@@ -333,57 +334,260 @@ class TokenTable:
     shorthand class means the same thing here as it does there.
     """
 
-    __slots__ = ("names", "patterns", "skip", "literals")
+    __slots__ = ("names", "patterns", "skip", "literals", "layout", "brackets", "cook")
 
-    def __init__(self, names, patterns, skip, literals):
+    def __init__(self, names, patterns, skip, literals, layout=None, brackets=(), cook=()):
         self.names = names
         self.patterns = patterns
         self.skip = skip
         self.literals = literals
+        self.layout = layout
+        self.brackets = brackets
+        self.cook = dict(cook)
+
+
+class Cook:
+    """What a string dialect resolves, as parameters rather than code, so a second
+    dialect in the family is a different table and not a second algorithm."""
+
+    __slots__ = ("simple", "hex4")
+
+    def __init__(self, simple, hex4):
+        self.simple = simple
+        self.hex4 = hex4
+
+
+class Layout:
+    """What `layout` emits, and the column arithmetic it runs on."""
+
+    __slots__ = ("tab", "newline", "indent", "dedent")
+
+    def __init__(self, tab, newline, indent, dedent):
+        self.tab = tab
+        self.newline = newline
+        self.indent = indent
+        self.dedent = dedent
+
+
+def _skip(source, table, pos):
+    """Run the discard patterns until none of them matches."""
+    n = len(source)
+    while True:
+        advanced = False
+        for pattern in table.skip:
+            m = pattern.match(source, pos)
+            if m is not None and m.end() > pos:
+                pos = m.end()
+                advanced = True
+                break
+        if not advanced or pos >= n:
+            return pos
+
+
+def _line_start(source, table, layout, indents, out, byte_of, pos):
+    """Measure one line's indentation and emit whatever the change calls for.
+
+    A blank or comment-only line produces nothing at all — no `NEWLINE`, no change to the
+    stack — which is why the skip patterns run *after* the indentation is measured.
+
+    Returns whether a line actually began. Running out of input while skipping blank
+    lines means none did, and the caller must not treat the file as mid-line.
+    """
+    n = len(source)
+    while True:
+        width = 0
+        while pos < n:
+            c = source[pos]
+            if c == " ":
+                width += 1
+            elif c == "\t":
+                width = (width // layout.tab + 1) * layout.tab
+            elif c != "\r":
+                break
+            pos += 1
+
+        pos = _skip(source, table, pos)
+        if pos >= n:
+            return pos, False
+        if source[pos] == "\n":
+            # The line held nothing but space, or a comment: go round again rather than
+            # letting its indentation count.
+            pos += 1
+            continue
+        break
+
+    at = byte_of(pos)
+    current = indents[-1]
+    if width > current:
+        indents.append(width)
+        out.append(Token(layout.indent, "", at, at))
+    elif width < current:
+        while indents[-1] > width:
+            indents.pop()
+            out.append(Token(layout.dedent, "", at, at))
+        if indents[-1] != width:
+            raise ParseError("unindent does not match any outer indentation level", at)
+    return pos, True
+
+
+def _cook(text, c, at):
+    """Resolve a quoted match into the value an action sees. The delimiters are stripped
+    unconditionally: the dialect supplies the pattern that matched them, so a cooked
+    token always carries exactly one on each side.
+
+    Positions are byte offsets, so an error lands where the Rust runtime puts it.
+    """
+    inner = text[1:-1]
+    out = []
+    i = 0
+    n = len(inner)
+
+    while i < n:
+        ch = inner[i]
+        if ch != "\\":
+            out.append(ch)
+            i += 1
+            continue
+
+        pos = at + 1 + len(inner[:i].encode())
+        if i + 1 >= n:
+            raise ParseError("string ends in a backslash", pos)
+        esc = inner[i + 1]
+        i += 2
+
+        to = c.simple.get(esc)
+        if to is not None:
+            out.append(to)
+            continue
+        if c.hex4 and esc == "u":
+            ch, i = _scalar(inner, i, pos)
+            out.append(ch)
+            continue
+        raise ParseError(f"unknown escape `\\{esc}`", pos)
+
+    return "".join(out)
+
+
+def _scalar(inner, i, pos):
+    """One `\\uXXXX`, joining a surrogate pair into the scalar it encodes. Rejecting a
+    lone surrogate is what keeps the result a valid string in every target."""
+    hi, i = _hex4(inner, i, pos)
+    if 0xD800 <= hi < 0xDC00:
+        if inner[i:i + 2] != "\\u":
+            raise ParseError("unpaired surrogate escape", pos)
+        lo, i = _hex4(inner, i + 2, pos)
+        if not 0xDC00 <= lo < 0xE000:
+            raise ParseError("unpaired surrogate escape", pos)
+        return chr(0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)), i
+    if 0xDC00 <= hi < 0xE000:
+        raise ParseError("unpaired surrogate escape", pos)
+    return chr(hi), i
+
+
+def _hex4(inner, i, pos):
+    digits = inner[i:i + 4]
+    if len(digits) != 4 or any(d not in "0123456789abcdefABCDEF" for d in digits):
+        raise ParseError("`\\u` needs four hexadecimal digits", pos)
+    return int(digits, 16), i + 4
+
+
+def _track_brackets(table, text, open_):
+    """Follow the nesting depth, which is what suppresses layout inside a bracketed
+    construct. A stray closer is left for the parser to complain about."""
+    if len(text) != 1:
+        return
+    for o, close in table.brackets:
+        if text == o:
+            open_.append(o)
+            return
+        if text == close:
+            if open_ and open_[-1] == o:
+                open_.pop()
+            return
 
 
 def tokenize(source, table):
     """Split `source` into tokens: skip what is discardable, then take the first literal
-    or pattern that matches. Order is significant, exactly as in the Rust runtime."""
+    or pattern that matches. Order is significant, exactly as in the Rust runtime.
+
+    With `layout` declared this also maintains an indent stack (Axis B) — an algorithm
+    rather than a table, written by hand here and, identically, in `src/runtime/mod.rs`.
+    """
     out = []
     pos = 0  # index into `source`, which `re` and slicing use
-    byte = 0  # byte offset, which spans use
     n = len(source)
+    indents = [0]
+    open_ = []  # open delimiters, kept rather than counted so one can be named
+    at_line_start = table.layout is not None
+
+    # Spans are byte offsets, so that a span means the same thing in every target.
+    prefix = 0
+    seen = 0
+
+    def byte_of(index):
+        nonlocal prefix, seen
+        if index < seen:
+            prefix, seen = 0, 0
+        prefix += len(source[seen:index].encode())
+        seen = index
+        return prefix
 
     while pos < n:
-        while True:
-            advanced = False
-            for pattern in table.skip:
-                m = pattern.match(source, pos)
-                if m is not None and m.end() > pos:
-                    byte += len(source[pos:m.end()].encode())
-                    pos = m.end()
-                    advanced = True
-                    break
-            if not advanced or pos >= n:
-                break
+        if table.layout is not None and not open_ and at_line_start:
+            pos, started = _line_start(
+                source, table, table.layout, indents, out, byte_of, pos
+            )
+            at_line_start = not started
+            continue
+
+        pos = _skip(source, table, pos)
         if pos >= n:
             break
 
+        # `layout` owns the newline; a `skip` pattern matching one is refused at codegen,
+        # so reaching here means the line really has ended.
+        if table.layout is not None and source[pos] == "\n":
+            if not open_:
+                at = byte_of(pos)
+                out.append(Token(table.layout.newline, "", at, at + 1))
+                at_line_start = True
+            pos += 1
+            continue
+
         for lit in table.literals:
             if source.startswith(lit, pos):
-                width = len(lit.encode())
-                out.append(Token(LITERAL, lit, byte, byte + width))
+                at = byte_of(pos)
+                out.append(Token(LITERAL, lit, at, at + len(lit.encode())))
                 pos += len(lit)
-                byte += width
+                _track_brackets(table, lit, open_)
                 break
         else:
             for kind, pattern in table.patterns:
                 m = pattern.match(source, pos)
                 if m is not None and m.end() > pos:
                     text = source[pos:m.end()]
-                    width = len(text.encode())
-                    out.append(Token(kind, text, byte, byte + width))
+                    at = byte_of(pos)
+                    c = table.cook.get(kind)
+                    cooked = None if c is None else _cook(text, c, at)
+                    end = at + len(text.encode())
+                    out.append(Token(kind, text, at, end, cooked))
                     pos = m.end()
-                    byte += width
+                    _track_brackets(table, text, open_)
                     break
             else:
-                raise ParseError(f"unexpected character `{source[pos]}`", byte)
+                raise ParseError(f"unexpected character `{source[pos]}`", byte_of(pos))
 
-    out.append(Token(ENDMARKER, "", byte, byte))
+    end = byte_of(n)
+    if open_:
+        raise ParseError(f"unclosed `{open_[0]}`", end)
+
+    # Close the final logical line, then unwind the indent stack.
+    if table.layout is not None:
+        if not at_line_start:
+            out.append(Token(table.layout.newline, "", end, end))
+        while len(indents) > 1:
+            indents.pop()
+            out.append(Token(table.layout.dedent, "", end, end))
+
+    out.append(Token(ENDMARKER, "", end, end))
     return out

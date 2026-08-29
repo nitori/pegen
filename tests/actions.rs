@@ -6,12 +6,14 @@
 use pegen::ast::{Schema, Ty};
 use pegen::meta::cst::{Expr, ExprKind};
 
-/// A `tokens` and `ast` preamble shared by the small grammars below.
+/// A `lexer` and `ast` preamble shared by the small grammars below.
 const HEAD: &str = "\
-tokens {
-    NAME   = /[A-Za-z_][A-Za-z0-9_]*/
-    NUMBER = /[0-9]+/
-    skip   = /[ \\t\\r\\n]+/
+lexer {
+    tokens {
+        NAME   = /[A-Za-z_][A-Za-z0-9_]*/
+        NUMBER = /[0-9]+/
+        skip   = /[ \\t\\r\\n]+/
+    }
 }
 
 ast {

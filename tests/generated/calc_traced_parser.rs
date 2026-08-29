@@ -366,11 +366,16 @@ const LITERALS: &[&str] = &["(", ")", "*", "+", "-", "/"];
 /// Token types, in declaration order — the index is the kind generated code matches on.
 const TOKEN_NAMES: &[&str] = &["NAME", "NUMBER"];
 
-const TABLE: rt::TokenTable = rt::TokenTable {
+/// Public so a consumer can tokenise without parsing — editor tooling, and the test that
+/// checks this table against the hand-written bootstrap lexer.
+pub const TABLE: rt::TokenTable = rt::TokenTable {
     names: TOKEN_NAMES,
     patterns: TOKEN_PATTERNS,
     skip: SKIP_PATTERNS,
     literals: LITERALS,
+    layout: None,
+    brackets: &[],
+    cook: &[],
 };
 
 /// `(kind, automaton)`. First match wins, so order is significant.

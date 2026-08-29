@@ -9,11 +9,17 @@
 # Ordered choice, like the rules below: the first pattern that matches at the cursor
 # wins. NUMBER carries its own leading `-`, which is what makes `-1.5` one token here
 # and two in a language where `-` is an operator.
-tokens {
-    STRING = /"(?:[^"\\\x00-\x1f]|\\.)*"/
-    NUMBER = /-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?/
-    NAME   = /[A-Za-z_][A-Za-z0-9_]*/
-    skip   = /[ \t\r\n]+/
+lexer {
+    # Supplies STRING — the pattern that matches it and the escapes that give it a
+    # value are halves of one thing, so the dialect owns both. Without this a `\n` in
+    # the source would reach the AST as a backslash and an `n`.
+    strings = json
+
+    tokens {
+        NUMBER = /-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?/
+        NAME   = /[A-Za-z_][A-Za-z0-9_]*/
+        skip   = /[ \t\r\n]+/
+    }
 }
 
 # The tree the actions build. Declared rather than inferred, so a misspelt node or a

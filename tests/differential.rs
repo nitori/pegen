@@ -14,6 +14,7 @@
 //! | `calc.peg` | typed | left recursion into an arena, an enumeration field |
 //! | `json.peg` | typed | nested lists, a product type, `&&`, string escapes |
 //! | `actions.peg` | typed | `??`, `flatten`, `~`, the empty list, token fields |
+//! | `blocks.peg` | typed | `layout` and `brackets` — the hand-written half of Axis B |
 //!
 //! The Python parsers are generated fresh each run rather than checked in: nothing here
 //! reads them, so they are not the reviewable artifact the Rust ones are.
@@ -35,6 +36,9 @@ mod json {
 }
 mod actions {
     include!("generated/actions_parser.rs");
+}
+mod blocks {
+    include!("generated/blocks_parser.rs");
 }
 
 /// Inputs both parsers must agree on, including ones that must be rejected: an error
@@ -99,6 +103,12 @@ const JSON_CORPUS: &[&str] = &[
     "[[], [[]]]",
     "{\"a\": 1}",
     "{\"a\": [1, {\"b\": null}], \"c\": true}",
+    // `strings = json` resolves these, so the two runtimes have to agree on the decoded
+    // value and not merely on where the token ended.
+    "\"\\u0041\\u00e9\\u65e5\"",
+    "\"\\ud83d\\ude00\"",
+    "\"\\b\\f\\n\\r\\t\\/\"",
+    "{\"\\u00e9\": \"\\u00e9\"}",
     // A whole document rather than a snippet, so the corpus is not only shapes someone
     // thought to write down.
     include_str!("fixtures/sample.json"),
@@ -110,6 +120,12 @@ const JSON_CORPUS: &[&str] = &[
     "[1,]",
     "",
     "nul",
+    // Rejected while cooking rather than while matching, so the position is the escape's
+    // and not the token's.
+    "\"\\q\"",
+    "\"\\u00\"",
+    "\"\\ud83d\"",
+    "\"\\udc00x\"",
 ];
 
 /// The corners of the action DSL that no real grammar here reaches.
@@ -131,6 +147,34 @@ const ACTIONS_CORPUS: &[&str] = &[
     "let x = call",
     "let x = call f(",
     "let",
+];
+
+/// The stateful tokeniser (Axis B), which is the one part of the pipeline written by
+/// hand twice rather than generated — so it is the part most able to drift.
+const BLOCKS_CORPUS: &[&str] = &[
+    "1\n",
+    // No trailing newline: the final logical line still has to close.
+    "1",
+    "f(1, 2)\n",
+    "if x:\n    1\n    2\n",
+    // Nesting, and a dedent of two levels at once.
+    "while y:\n    if z:\n        1\n2\n",
+    // Blank and comment-only lines must not touch the indent stack.
+    "if x:\n\n    # comment\n    1\n\n\n2\n",
+    "# leading comment\n1\n",
+    // `brackets` suppresses layout, so these span lines.
+    "f(1,\n  2,\n      3)\n",
+    "[1, [2, [3]], 4]\n",
+    "if x:\n    f(1,\n      2)\n",
+    // A tab is worth eight columns, so these two suites are the same depth.
+    "if x:\n\t1\n        2\n",
+    // Rejected, and the messages have to match too.
+    "if x:\n    1\n  2\n",
+    "f(1\n",
+    "if x:\n1\n",
+    "  1\n",
+    "",
+    "\n\n",
 ];
 
 /// Run the generated Python parser over `inputs`, returning one line each.
@@ -275,6 +319,17 @@ fn the_two_backends_agree_on_every_corner_of_the_action_dsl() {
 }
 
 #[test]
+fn the_two_backends_agree_on_layout_and_brackets() {
+    let ours = rust_trees!(blocks, BLOCKS_CORPUS, |p: &blocks::Parsed| p.dump());
+    agree(
+        include_str!("../grammar/blocks.peg"),
+        "blocks",
+        BLOCKS_CORPUS,
+        ours,
+    );
+}
+
+#[test]
 fn the_corpora_cover_both_outcomes() {
     // A harness that only ever saw successes would not be checking the error path, and
     // a stray `!` prefix on every line would still pass.
@@ -291,6 +346,10 @@ fn the_corpora_cover_both_outcomes() {
         (
             "actions",
             rust_trees!(actions, ACTIONS_CORPUS, |p: &actions::Parsed| p.dump()),
+        ),
+        (
+            "blocks",
+            rust_trees!(blocks, BLOCKS_CORPUS, |p: &blocks::Parsed| p.dump()),
         ),
     ];
     for (name, trees) in &corpora {

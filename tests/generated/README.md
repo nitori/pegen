@@ -35,9 +35,14 @@ To refresh after changing the emitter or a grammar:
 cargo run -- gen-rust grammar/json.peg > tests/generated/json_parser.rs
 cargo run -- gen-rust grammar/expr.peg > tests/generated/expr_parser.rs
 cargo run -- gen-rust grammar/calc.peg > tests/generated/calc_parser.rs
+cargo run -- gen-rust grammar/blocks.peg > tests/generated/blocks_parser.rs
 cargo run -- gen-rust --trace grammar/calc.peg > tests/generated/calc_traced_parser.rs
 cargo run -- gen-rust tests/fixtures/actions.peg > tests/generated/actions_parser.rs
 ```
+
+`blocks_parser.rs` is the only one whose tokeniser is stateful: `blocks.peg` declares
+`indents` and `brackets`, so it is what compiles and runs the indent-stack path.
+`json_parser.rs` is the only one that cooks, since `json.peg` declares `strings = json`.
 
 `.gitattributes` marks them `linguist-generated -diff`, so they collapse in review and do
 not skew language statistics.

@@ -21,6 +21,11 @@ pub const KNOWN_FLAGS: &[&str] = &["memo", "error"];
 /// is what actually has to honour them.
 pub use crate::regex::KNOWN_FLAGS as KNOWN_REGEX_FLAGS;
 
+/// What a `lexer { … }` block may contain (`PLAN.md` §3, Axis B). Rejecting anything
+/// else is what lets the set grow later without an older grammar having silently meant
+/// something.
+pub const KNOWN_LEXER_MODES: &[&str] = &["indents", "strings", "brackets", "tokens"];
+
 pub fn parse(source: &str) -> Result<Grammar> {
     let tokens = lexer::lex(source)?;
     Parser { toks: tokens, pos: 0, source }.grammar()
@@ -129,6 +134,7 @@ impl<'a> Parser<'a> {
             metas.push(self.meta()?);
         }
 
+        let mut lexer = Vec::new();
         let mut tokens = Vec::new();
         let mut ast = Vec::new();
         let mut rules = Vec::new();
@@ -137,11 +143,20 @@ impl<'a> Parser<'a> {
             if self.eat(TokKind::Newline) {
                 continue;
             }
-            // `tokens` and `ast` are not reserved: only the following `{` makes either a
+            // None of the block names is reserved: only the following `{` makes one a
             // block, so a grammar may still have rules with those names.
-            if self.at_name("tokens") && self.peek_at(1).is_op("{") {
-                tokens.extend(self.token_block()?);
+            if self.at_name("lexer") && self.peek_at(1).is_op("{") {
+                let (decls, defs) = self.lexer_block()?;
+                lexer.extend(decls);
+                tokens.extend(defs);
                 continue;
+            }
+            if self.at_name("tokens") && self.peek_at(1).is_op("{") {
+                return Err(Diagnostic::new(
+                    self.peek().span,
+                    "`tokens` must be declared inside a `lexer { … }` block",
+                )
+                .note("wrap it: `lexer { tokens { … } }`"));
             }
             if self.at_name("ast") && self.peek_at(1).is_op("{") {
                 ast.extend(self.ast_block()?);
@@ -160,7 +175,145 @@ impl<'a> Parser<'a> {
         }
 
         let end = self.peek().span;
-        Ok(Grammar { source: self.source.to_string(), metas, tokens, ast, rules, span: start.to(end) })
+        Ok(Grammar {
+            source: self.source.to_string(),
+            metas,
+            lexer,
+            tokens,
+            ast,
+            rules,
+            span: start.to(end),
+        })
+    }
+
+    /// ```text
+    /// lexer_block: "lexer" "{" lexer_entry+ "}" NEWLINE
+    /// lexer_entry: "indents" "=" NAME | "brackets" "=" STRING | token_block
+    /// ```
+    ///
+    /// Self-delimiting like the other blocks: braces suppress layout, so an entry ends
+    /// where the next name begins.
+    fn lexer_block(&mut self) -> Result<(Vec<LexerDecl>, Vec<TokenDef>)> {
+        let open = self.bump().span; // `lexer`
+        self.expect_op("{")?;
+
+        let mut decls: Vec<LexerDecl> = Vec::new();
+        let mut tokens: Vec<TokenDef> = Vec::new();
+        let mut tokens_at: Option<Span> = None;
+
+        while !self.at_op("}") {
+            // Braces suppress layout, so a NEWLINE inside the block means the lexer
+            // closed the final line at end of input — the brace was never matched.
+            if self.at(TokKind::EndMarker) || self.at(TokKind::Newline) {
+                return Err(Diagnostic::new(open, "unterminated `lexer` block"));
+            }
+
+            if self.at_name("tokens") && self.peek_at(1).is_op("{") {
+                let at = self.peek().span;
+                if tokens_at.is_some() {
+                    return Err(Diagnostic::new(at, "`tokens` is declared twice"));
+                }
+                tokens_at = Some(at);
+                tokens = self.token_block()?;
+                continue;
+            }
+
+            let decl = self.lexer_decl()?;
+            if decls.iter().any(|d| d.name() == decl.name()) {
+                return Err(Diagnostic::new(
+                    decl.span(),
+                    format!("`{}` is declared twice", decl.name()),
+                ));
+            }
+            decls.push(decl);
+        }
+
+        self.expect_op("}")?;
+        self.eat(TokKind::Newline);
+
+        if decls.is_empty() && tokens_at.is_none() {
+            return Err(Diagnostic::new(open, "`lexer` block is empty"));
+        }
+        Ok((decls, tokens))
+    }
+
+    fn lexer_decl(&mut self) -> Result<LexerDecl> {
+        let name = self.expect(TokKind::Name)?;
+        match name.text.as_str() {
+            "indents" => self.indents_decl(name.span),
+            "strings" => self.strings_decl(name.span),
+            "brackets" => self.brackets_decl(name.span),
+            other => Err(Diagnostic::new(
+                name.span,
+                format!("unknown lexer setting `{other}`"),
+            )
+            .note(format!("known settings: {}", KNOWN_LEXER_MODES.join(", ")))),
+        }
+    }
+
+    /// `indents = python3`. A dialect name rather than a parameter list, because a name
+    /// has a reference implementation to be checked against (`tokenizer.md` §5).
+    fn indents_decl(&mut self, name: Span) -> Result<LexerDecl> {
+        self.expect_op("=")?;
+        let value = self.expect(TokKind::Name)?;
+
+        if crate::dialect::indents(&value.text).is_none() {
+            return Err(Diagnostic::new(
+                value.span,
+                format!("unknown `indents` dialect `{}`", value.text),
+            )
+            .note(format!("known dialects: {}", crate::dialect::indent_names())));
+        }
+        Ok(LexerDecl::Indents { dialect: value.text, span: name.to(value.span) })
+    }
+
+    /// `strings = json`. The dialect contributes the token type as well as its escapes,
+    /// so the two cannot drift apart.
+    fn strings_decl(&mut self, name: Span) -> Result<LexerDecl> {
+        self.expect_op("=")?;
+        let value = self.expect(TokKind::Name)?;
+
+        if crate::dialect::strings(&value.text).is_none() {
+            return Err(Diagnostic::new(
+                value.span,
+                format!("unknown `strings` dialect `{}`", value.text),
+            )
+            .note(format!("known dialects: {}", crate::dialect::string_names())));
+        }
+        Ok(LexerDecl::Strings { dialect: value.text, span: name.to(value.span) })
+    }
+
+    /// `brackets = "()[]{}"` — consecutive characters, read as open/close pairs.
+    fn brackets_decl(&mut self, name: Span) -> Result<LexerDecl> {
+        self.expect_op("=")?;
+        let text = self.expect(TokKind::String)?;
+        let span = name.to(text.span);
+
+        let chars: Vec<char> = unquote(&text.text).chars().collect();
+        if chars.is_empty() {
+            return Err(Diagnostic::new(text.span, "`brackets` names no delimiters"));
+        }
+        if !chars.len().is_multiple_of(2) {
+            return Err(Diagnostic::new(
+                text.span,
+                "`brackets` needs an even number of characters",
+            )
+            .note("each pair is an opening delimiter followed by its closing one"));
+        }
+
+        let mut pairs = Vec::new();
+        for pair in chars.chunks(2) {
+            let (open, close) = (pair[0], pair[1]);
+            if open == close {
+                return Err(Diagnostic::new(
+                    text.span,
+                    format!("`{open}` cannot be both the opening and closing delimiter"),
+                )
+                .note("nesting depth is not recoverable from a symmetric delimiter"));
+            }
+            pairs.push((open, close));
+        }
+        Ok(LexerDecl::Brackets { pairs, span })
     }
 
     /// ```text

@@ -54,6 +54,16 @@ pub fn source(pattern: &str, flags: &str, span: Span) -> Result<String> {
     Ok(render::render(&hir))
 }
 
+/// Whether any string this pattern matches can contain a newline.
+///
+/// `layout` needs it: a `skip` pattern that swallows `\n` would eat the line structure
+/// the indent stack is built from, and the failure would show up as a parse error a long
+/// way from its cause.
+pub fn matches_newline(pattern: &str, flags: &str, span: Span) -> Result<bool> {
+    let hir = parse::parse(pattern, parse::Flags::parse(flags), span)?;
+    Ok(parse::contains_newline(&hir))
+}
+
 /// Parse and compile one pattern, for a target with no regex engine of its own.
 pub fn build(pattern: &str, flags: &str, span: Span) -> Result<Dfa> {
     let hir = parse::parse(pattern, parse::Flags::parse(flags), span)?;

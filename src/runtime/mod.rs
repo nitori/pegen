@@ -43,16 +43,18 @@ pub enum TokenKind {
 pub struct Token {
     pub kind: TokenKind,
     pub text: String,
+    /// What the text stands for once its escapes are resolved, when the token's type
+    /// declares a string dialect. `None` means the match is its own value.
+    pub cooked: Option<String>,
     /// Byte offsets into the source.
     pub start: usize,
     pub end: usize,
 }
 
 impl Token {
-    /// Identical to `text` while no token type cooks its match — a quoted string arrives
-    /// with its quotes. This is where that cooking would go.
+    /// What an action sees: the resolved text for a cooked type, the raw match otherwise.
     pub fn value(&self) -> &str {
-        &self.text
+        self.cooked.as_deref().unwrap_or(&self.text)
     }
 
     pub fn span(&self) -> Span {
@@ -385,6 +387,30 @@ pub struct TokenTable {
     pub skip: &'static [Dfa],
     /// Punctuation literals the grammar mentions, longest first.
     pub literals: &'static [&'static str],
+    /// Axis B (`PLAN.md` §3): the stateful part, which is an algorithm rather than data
+    /// and so is hand-written below rather than interpreted from a table.
+    pub layout: Option<Layout>,
+    /// Delimiter pairs whose nesting depth suppresses layout.
+    pub brackets: &'static [(char, char)],
+    /// `(token kind, escapes)` for the types a string dialect supplied.
+    pub cook: &'static [(u32, Cook)],
+}
+
+/// What a string dialect resolves, as parameters rather than code, so a second dialect
+/// in the family is a different table and not a second algorithm (`tokenizer.md` §5).
+pub struct Cook {
+    /// `\<c>` and what it stands for.
+    pub simple: &'static [(char, char)],
+    /// `\uXXXX`, with surrogate pairs combined into one scalar.
+    pub hex4: bool,
+}
+
+/// What `layout` emits, and the column arithmetic it runs on.
+pub struct Layout {
+    pub tab: u32,
+    pub newline: u32,
+    pub indent: u32,
+    pub dedent: u32,
 }
 
 /// A compiled token pattern, `states[0]` being the start. The runtime never parses a
@@ -432,29 +458,52 @@ pub fn dfa_match(dfa: &Dfa, s: &str) -> Option<usize> {
 /// Ordered choice rather than longest-match, so the tokeniser is as deterministic as the
 /// parser and for the same reason. The consequence is that declaration order is
 /// semantic: `INT` before `FLOAT` would take the `1` of `1.5` and leave `.5` behind.
+///
+/// With `layout` declared this also maintains an indent stack (Axis B). That half is an
+/// algorithm rather than a table, so it is written by hand here and, identically, in
+/// every other target's runtime — the differential harness is what holds them together.
 pub fn tokenize(source: &str, table: &TokenTable) -> Result<Vec<Token>, ParseError> {
     let mut out = Vec::new();
     let mut pos = 0usize;
+    let mut indents: Vec<u32> = vec![0];
+    // Open delimiters, kept rather than counted so an unclosed one can be named.
+    let mut open: Vec<char> = Vec::new();
+    let mut at_line_start = table.layout.is_some();
 
     'next: while pos < source.len() {
-        loop {
-            let mut advanced = false;
-            for dfa in table.skip {
-                match dfa_match(dfa, &source[pos..]) {
-                    Some(n) if n > 0 => {
-                        pos += n;
-                        advanced = true;
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-            if !advanced || pos >= source.len() {
-                break;
-            }
+        if let Some(layout) = &table.layout
+            && open.is_empty()
+            && at_line_start
+        {
+            let (next, started) = line_start(source, table, layout, &mut indents, &mut out, pos)?;
+            pos = next;
+            at_line_start = !started;
+            continue;
         }
+
+        pos = skip(source, table, pos);
         if pos >= source.len() {
             break;
+        }
+
+        // `layout` owns the newline; a `skip` pattern matching one is refused at
+        // codegen, so reaching here means the line really has ended. Inside brackets it
+        // is not significant, which is what lets a construct span lines.
+        if let Some(layout) = &table.layout
+            && source.as_bytes()[pos] == b'\n'
+        {
+            if open.is_empty() {
+                out.push(Token {
+                    kind: TokenKind::Type(layout.newline),
+                    text: String::new(),
+                    cooked: None,
+                    start: pos,
+                    end: pos + 1,
+                });
+                at_line_start = true;
+            }
+            pos += 1;
+            continue;
         }
 
         for lit in table.literals {
@@ -462,10 +511,12 @@ pub fn tokenize(source: &str, table: &TokenTable) -> Result<Vec<Token>, ParseErr
                 out.push(Token {
                     kind: TokenKind::Literal,
                     text: (*lit).to_string(),
+                    cooked: None,
                     start: pos,
                     end: pos + lit.len(),
                 });
                 pos += lit.len();
+                track_brackets(table, lit, &mut open);
                 continue 'next;
             }
         }
@@ -474,12 +525,13 @@ pub fn tokenize(source: &str, table: &TokenTable) -> Result<Vec<Token>, ParseErr
             match dfa_match(dfa, &source[pos..]) {
                 Some(n) if n > 0 => {
                     let end = pos + n;
-                    out.push(Token {
-                        kind: TokenKind::Type(*kind),
-                        text: source[pos..end].to_string(),
-                        start: pos,
-                        end,
-                    });
+                    let text = source[pos..end].to_string();
+                    track_brackets(table, &text, &mut open);
+                    let cooked = match table.cook.iter().find(|(k, _)| k == kind) {
+                        Some((_, c)) => Some(cook(&text, c, pos)?),
+                        None => None,
+                    };
+                    out.push(Token { kind: TokenKind::Type(*kind), text, cooked, start: pos, end });
                     pos = end;
                     continue 'next;
                 }
@@ -491,15 +543,229 @@ pub fn tokenize(source: &str, table: &TokenTable) -> Result<Vec<Token>, ParseErr
         return Err(ParseError { msg: format!("unexpected character `{c}`"), pos });
     }
 
+    if let Some(delim) = open.first() {
+        return Err(ParseError { msg: format!("unclosed `{delim}`"), pos: source.len() });
+    }
+
+    // Close the final logical line, then unwind the indent stack.
+    if let Some(layout) = &table.layout {
+        if !at_line_start {
+            out.push(Token {
+                kind: TokenKind::Type(layout.newline),
+                text: String::new(),
+                cooked: None,
+                start: source.len(),
+                end: source.len(),
+            });
+        }
+        while indents.len() > 1 {
+            indents.pop();
+            out.push(Token {
+                kind: TokenKind::Type(layout.dedent),
+                text: String::new(),
+                cooked: None,
+                start: source.len(),
+                end: source.len(),
+            });
+        }
+    }
+
     out.push(Token {
         kind: TokenKind::EndMarker,
         text: String::new(),
+        cooked: None,
         start: source.len(),
         end: source.len(),
     });
     Ok(out)
 }
 
+/// Run the discard patterns until none of them matches.
+fn skip(source: &str, table: &TokenTable, mut pos: usize) -> usize {
+    loop {
+        let mut advanced = false;
+        for dfa in table.skip {
+            match dfa_match(dfa, &source[pos..]) {
+                Some(n) if n > 0 => {
+                    pos += n;
+                    advanced = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if !advanced || pos >= source.len() {
+            return pos;
+        }
+    }
+}
+
+/// Measure one line's indentation and emit whatever the change calls for.
+///
+/// A blank or comment-only line produces nothing at all — no `NEWLINE`, no change to the
+/// stack — which is why the skip patterns run *after* the indentation is measured.
+///
+/// Returns whether a line actually began. Running out of input while skipping blank
+/// lines means none did, and the caller must not treat the file as mid-line.
+fn line_start(
+    source: &str,
+    table: &TokenTable,
+    layout: &Layout,
+    indents: &mut Vec<u32>,
+    out: &mut Vec<Token>,
+    start: usize,
+) -> Result<(usize, bool), ParseError> {
+    let mut pos = start;
+    let mut width: u32;
+    loop {
+        width = 0;
+        while let Some(&b) = source.as_bytes().get(pos) {
+            match b {
+                b' ' => width += 1,
+                b'\t' => width = (width / layout.tab + 1) * layout.tab,
+                b'\r' => {}
+                _ => break,
+            }
+            pos += 1;
+        }
+
+        pos = skip(source, table, pos);
+        match source.as_bytes().get(pos) {
+            // The line held nothing but space, or a comment: it never happened, so go
+            // round again rather than letting its indentation count.
+            Some(b'\n') => pos += 1,
+            None => return Ok((pos, false)),
+            _ => break,
+        }
+    }
+
+    let current = *indents.last().expect("the stack starts with 0 and is never emptied");
+    if width > current {
+        indents.push(width);
+        out.push(Token {
+            kind: TokenKind::Type(layout.indent),
+            text: String::new(),
+            cooked: None,
+            start: pos,
+            end: pos,
+        });
+    } else if width < current {
+        while *indents.last().expect("0 is never popped") > width {
+            indents.pop();
+            out.push(Token {
+                kind: TokenKind::Type(layout.dedent),
+                text: String::new(),
+                cooked: None,
+                start: pos,
+                end: pos,
+            });
+        }
+        if *indents.last().expect("0 is never popped") != width {
+            return Err(ParseError {
+                msg: "unindent does not match any outer indentation level".to_string(),
+                pos,
+            });
+        }
+    }
+    Ok((pos, true))
+}
+
+/// Resolve a quoted match into the value an action sees. The delimiters are stripped
+/// unconditionally: the dialect supplies the pattern that matched them, so a cooked
+/// token always carries exactly one on each side.
+fn cook(text: &str, c: &Cook, at: usize) -> Result<String, ParseError> {
+    let inner = &text[1..text.len() - 1];
+    let b = inner.as_bytes();
+    let mut out = String::with_capacity(inner.len());
+    let mut i = 0;
+
+    while i < b.len() {
+        if b[i] != b'\\' {
+            let ch = inner[i..].chars().next().expect("i is on a char boundary");
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+
+        let pos = at + 1 + i;
+        let Some(esc) = inner[i + 1..].chars().next() else {
+            return Err(ParseError { msg: "string ends in a backslash".to_string(), pos });
+        };
+        i += 1 + esc.len_utf8();
+
+        if let Some((_, to)) = c.simple.iter().find(|(from, _)| *from == esc) {
+            out.push(*to);
+            continue;
+        }
+        if c.hex4 && esc == 'u' {
+            out.push(scalar(b, &mut i, pos)?);
+            continue;
+        }
+        return Err(ParseError { msg: format!("unknown escape `\\{esc}`"), pos });
+    }
+    Ok(out)
+}
+
+/// One `\uXXXX`, joining a surrogate pair into the scalar it encodes. Rejecting a lone
+/// surrogate is what keeps the result a valid string in every target.
+fn scalar(b: &[u8], i: &mut usize, pos: usize) -> Result<char, ParseError> {
+    let hi = hex4(b, i, pos)?;
+    let value = if (0xD800..0xDC00).contains(&hi) {
+        if b.get(*i) != Some(&b'\\') || b.get(*i + 1) != Some(&b'u') {
+            return Err(ParseError { msg: "unpaired surrogate escape".to_string(), pos });
+        }
+        *i += 2;
+        let lo = hex4(b, i, pos)?;
+        if !(0xDC00..0xE000).contains(&lo) {
+            return Err(ParseError { msg: "unpaired surrogate escape".to_string(), pos });
+        }
+        0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
+    } else if (0xDC00..0xE000).contains(&hi) {
+        return Err(ParseError { msg: "unpaired surrogate escape".to_string(), pos });
+    } else {
+        hi
+    };
+    char::from_u32(value)
+        .ok_or_else(|| ParseError { msg: "escape is not a character".to_string(), pos })
+}
+
+fn hex4(b: &[u8], i: &mut usize, pos: usize) -> Result<u32, ParseError> {
+    let mut v = 0;
+    for _ in 0..4 {
+        let d = b
+            .get(*i)
+            .map(|c| *c as char)
+            .and_then(|c| c.to_digit(16))
+            .ok_or_else(|| ParseError {
+                msg: "`\\u` needs four hexadecimal digits".to_string(),
+                pos,
+            })?;
+        v = v * 16 + d;
+        *i += 1;
+    }
+    Ok(v)
+}
+
+/// Follow the nesting depth, which is what suppresses layout inside a bracketed
+/// construct. A stray closer is left for the parser to complain about.
+fn track_brackets(table: &TokenTable, text: &str, open: &mut Vec<char>) {
+    let mut chars = text.chars();
+    let (Some(c), None) = (chars.next(), chars.next()) else {
+        return;
+    };
+    for (o, close) in table.brackets {
+        if c == *o {
+            open.push(c);
+            return;
+        }
+        if c == *close {
+            if open.last() == Some(o) {
+                open.pop();
+            }
+            return;
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -509,6 +775,7 @@ mod tests {
         Token {
             kind: TokenKind::Literal,
             text: text.to_string(),
+            cooked: None,
             start,
             end: start + text.len(),
         }
@@ -535,7 +802,13 @@ mod tests {
             let tokens = vec![
                 tok("ab", 0),
                 tok("cde", 3),
-                Token { kind: TokenKind::EndMarker, text: String::new(), start: 6, end: 6 },
+                Token {
+                    kind: TokenKind::EndMarker,
+                    text: String::new(),
+                    cooked: None,
+                    start: 6,
+                    end: 6,
+                },
             ];
             P { s: ParserState::new(tokens), cache: MemoCache::new(), calls: 0 }
         }

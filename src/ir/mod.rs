@@ -49,6 +49,8 @@ pub struct Ir {
     /// Kept so a backend quoting an alternative need not reconstruct it from spans.
     pub source: String,
     pub metas: Vec<Meta>,
+    /// The structural modes the grammar declared. Default means a stateless tokeniser.
+    pub lexer: Lexer,
     /// In source order, and empty when the grammar has no `tokens` block — which is
     /// what selects the built-in set.
     pub tokens: Vec<TokenDef>,
@@ -75,6 +77,39 @@ impl Ir {
 }
 
 /// A declared token type. `skip` is the reserved name for what the tokeniser discards.
+/// The stateful half of tokenising (`PLAN.md` §3, Axis B), as declared by `lexer { … }`.
+///
+/// Unlike a token pattern, none of this is data a runtime can interpret generically — it
+/// is an algorithm each target implements by hand, so what reaches a backend is only the
+/// configuration it runs on.
+#[derive(Clone, Debug, Default)]
+pub struct Lexer {
+    pub layout: Option<Layout>,
+    /// The dialect that supplies a string token type and resolves its escapes.
+    pub strings: Option<crate::dialect::Strings>,
+    /// Pairs whose nesting depth suppresses layout, so a bracketed construct may span
+    /// lines. Meaningful without `layout` only in that it costs nothing.
+    pub brackets: Vec<(char, char)>,
+}
+
+impl Lexer {
+    /// Whether anything here makes the tokeniser stateful.
+    pub fn is_stateless(&self) -> bool {
+        self.layout.is_none() && self.brackets.is_empty()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Layout {
+    /// What a tab advances the column to.
+    pub tab: u32,
+    pub span: Span,
+}
+
+/// Emitted by `layout` rather than matched by a pattern, so these occupy token-type
+/// indices without appearing in the pattern table.
+pub const LAYOUT_TOKENS: &[&str] = &["NEWLINE", "INDENT", "DEDENT"];
+
 #[derive(Clone, Debug)]
 pub struct TokenDef {
     pub name: String,

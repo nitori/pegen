@@ -125,6 +125,91 @@ fn triple_quoted_meta_values_are_supported() {
     }
 }
 
+// ---- the lexer block --------------------------------------------------------
+
+/// The message from a grammar that must not parse.
+fn parse_err(src: &str) -> String {
+    match meta::parse(src) {
+        Ok(_) => panic!("expected a parse error"),
+        Err(e) => e.msg,
+    }
+}
+
+#[test]
+fn a_lexer_block_declares_the_structural_modes() {
+    use pegen::meta::cst::LexerDecl;
+
+    let g = parse_ok("lexer {\n    indents = python3\n    brackets = \"()[]\"\n}\nfoo: bar\n");
+    assert_eq!(g.lexer.len(), 2);
+    match &g.lexer[0] {
+        LexerDecl::Indents { dialect, .. } => assert_eq!(dialect, "python3"),
+        other => panic!("expected indents, got {other:?}"),
+    }
+    match &g.lexer[1] {
+        LexerDecl::Brackets { pairs, .. } => assert_eq!(pairs, &[('(', ')'), ('[', ']')]),
+        other => panic!("expected brackets, got {other:?}"),
+    }
+}
+
+#[test]
+fn the_lexer_block_holds_the_token_patterns() {
+    let g = parse_ok("lexer { indents = python3 tokens { A = /[0-9]+/ } }\nstart: A\n");
+    assert_eq!(g.lexer.len(), 1);
+    assert_eq!(g.tokens.len(), 1);
+    assert_eq!(g.tokens[0].name, "A");
+}
+
+#[test]
+fn a_dialect_name_resolves_to_its_parameters() {
+    // The tab width is what `python3` *means*, not something a grammar chooses.
+    let src = "lexer { indents = python3 tokens { NAME = /[a-z]+/ skip = /[ ]+/ } }\nfoo: NAME\n";
+    let ir = pegen::compile(src).expect("compile failed");
+    assert_eq!(ir.lexer.layout.expect("layout declared").tab, 8);
+}
+
+#[test]
+fn lexer_is_not_a_reserved_word() {
+    // Only the following `{` makes it a block, exactly as for `tokens` and `ast`.
+    let g = parse_ok("start: lexer\nlexer: NAME\n");
+    assert!(g.lexer.is_empty());
+    assert_eq!(g.rules[1].name, "lexer");
+}
+
+#[test]
+fn a_malformed_lexer_block_is_rejected() {
+    for (src, expected) in [
+        ("lexer {\n}\nfoo: bar\n", "`lexer` block is empty"),
+        ("lexer {\n", "unterminated `lexer` block"),
+        ("lexer { indent = python3 }\nfoo: bar\n", "unknown lexer setting"),
+        ("lexer { indents = python9 }\nfoo: bar\n", "unknown `indents` dialect"),
+        ("lexer { strings = json5 }\nfoo: bar\n", "unknown `strings` dialect"),
+        (
+            "lexer { indents = python3 indents = python3 }\nfoo: bar\n",
+            "`indents` is declared twice",
+        ),
+        (
+            "lexer { tokens { A = /a/ } tokens { B = /b/ } }\nfoo: bar\n",
+            "`tokens` is declared twice",
+        ),
+        ("lexer { brackets = \"(\" }\nfoo: bar\n", "even number of characters"),
+        ("lexer { brackets = \"\" }\nfoo: bar\n", "names no delimiters"),
+        (
+            "lexer { brackets = \"||\" }\nfoo: bar\n",
+            "cannot be both the opening and closing delimiter",
+        ),
+    ] {
+        let msg = parse_err(src);
+        assert!(msg.contains(expected), "for {src:?}: got {msg}");
+    }
+}
+
+#[test]
+fn a_top_level_tokens_block_says_where_it_belongs() {
+    // The old notation, which should name its replacement rather than fail obscurely.
+    let msg = parse_err("tokens { A = /[0-9]+/ }\nstart: A\n");
+    assert!(msg.contains("must be declared inside a `lexer"), "got {msg}");
+}
+
 // ---- items ------------------------------------------------------------------
 
 fn first_item(src: &str) -> Item {
@@ -207,7 +292,8 @@ fn the_meta_grammar_parses_itself() {
 #[test]
 fn both_regex_delimiters_parse_and_carry_flags() {
     let g = parse_ok(
-        "tokens { A = /[0-9]+/ B = @https?://x@ C = @foo|bar@i D = /a\\/b/ }\nstart: A\n",
+        "lexer { tokens { A = /[0-9]+/ B = @https?://x@ C = @foo|bar@i D = /a\\/b/ } }\n\
+         start: A\n",
     );
     let pat = |i: usize| &g.tokens[i].patterns[0];
 
@@ -222,7 +308,7 @@ fn both_regex_delimiters_parse_and_carry_flags() {
 
 #[test]
 fn a_token_may_have_alternative_patterns() {
-    let g = parse_ok("tokens { skip = /[ \\t]+/ | /#[^\\n]*/ }\nstart: NAME\n");
+    let g = parse_ok("lexer { tokens { skip = /[ \\t]+/ | /#[^\\n]*/ } }\nstart: NAME\n");
     assert_eq!(g.tokens[0].name, "skip");
     assert_eq!(g.tokens[0].patterns.len(), 2);
     // A `#` inside a pattern is not a comment.
@@ -240,12 +326,12 @@ fn regex_delimiters_are_only_special_after_a_pattern_marker() {
 
 #[test]
 fn an_unterminated_regex_is_an_error() {
-    let err = meta::parse("tokens { A = /[0-9]+ }\nstart: A\n").unwrap_err();
+    let err = meta::parse("lexer { tokens { A = /[0-9]+ } }\nstart: A\n").unwrap_err();
     assert!(err.msg.contains("unterminated regex"), "{}", err.msg);
 }
 
 #[test]
 fn an_unknown_regex_flag_is_an_error() {
-    let err = meta::parse("tokens { A = /a/z }\nstart: A\n").unwrap_err();
+    let err = meta::parse("lexer { tokens { A = /a/z } }\nstart: A\n").unwrap_err();
     assert!(err.msg.contains("unknown regex flag `z`"), "{}", err.msg);
 }

@@ -235,6 +235,37 @@ impl {name} {{
             .collect::<Vec<_>>()
             .join(", ");
 
+        let layout = match &t.layout {
+            None => "None".to_string(),
+            Some(l) => format!(
+                "Some(rt::Layout {{ tab: {}, newline: {}, indent: {}, dedent: {} }})",
+                l.tab, l.newline, l.indent, l.dedent
+            ),
+        };
+        let brackets = t
+            .brackets
+            .iter()
+            .map(|(o, c)| format!("({}, {})", quote_char(*o), quote_char(*c)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let cook = t
+            .cook
+            .iter()
+            .map(|(k, c)| {
+                let simple = c
+                    .simple
+                    .iter()
+                    .map(|(f, t)| format!("({}, {})", quote_char(*f), quote_char(*t)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "({k}, rt::Cook {{ simple: &[{simple}], hex4: {} }})",
+                    c.hex4
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+
         format!(
             "
 // ---- token tables ----------------------------------------------------------
@@ -247,11 +278,16 @@ const LITERALS: &[&str] = &[{literals}];
 /// Token types, in declaration order — the index is the kind generated code matches on.
 const TOKEN_NAMES: &[&str] = &[{token_names}];
 
-const TABLE: rt::TokenTable = rt::TokenTable {{
+/// Public so a consumer can tokenise without parsing — editor tooling, and the test that
+/// checks this table against the hand-written bootstrap lexer.
+pub const TABLE: rt::TokenTable = rt::TokenTable {{
     names: TOKEN_NAMES,
     patterns: TOKEN_PATTERNS,
     skip: SKIP_PATTERNS,
     literals: LITERALS,
+    layout: {layout},
+    brackets: &[{brackets}],
+    cook: &[{cook}],
 }};
 
 /// `(kind, automaton)`. First match wins, so order is significant.
@@ -510,6 +546,11 @@ fn build_children(children: &Children) -> String {
             s
         }
     }
+}
+
+/// A Rust `char` literal. `{:?}` on a `char` escapes what needs it and nothing else.
+fn quote_char(c: char) -> String {
+    format!("{c:?}")
 }
 
 fn dfa_const(i: usize, dfa: &Dfa) -> String {

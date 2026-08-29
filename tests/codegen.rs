@@ -33,6 +33,10 @@ mod actions {
     include!("generated/actions_parser.rs");
 }
 
+mod blocks {
+    include!("generated/blocks_parser.rs");
+}
+
 // ---- generated parsers actually parse ---------------------------------------
 
 /// Render a parsed document back to compact JSON.
@@ -48,7 +52,7 @@ fn json_render(ast: &json::Ast, r: json::ValueRef) -> String {
                 .iter()
                 .map(|m| {
                     let m = &ast[*m];
-                    format!("{}:{}", m.key, json_render(ast, m.value))
+                    format!("{}:{}", json_quote(&m.key), json_render(ast, m.value))
                 })
                 .collect();
             format!("{{{}}}", inner.join(","))
@@ -57,12 +61,32 @@ fn json_render(ast: &json::Ast, r: json::ValueRef) -> String {
             let inner: Vec<String> = items.iter().map(|i| json_render(ast, *i)).collect();
             format!("[{}]", inner.join(","))
         }
-        // `.value` is the token's text, so a string keeps its quotes and the render is
-        // valid JSON again.
-        json::ValueKind::Str { value } | json::ValueKind::Num { value } => value.clone(),
+        json::ValueKind::Str { value } => json_quote(value),
+        json::ValueKind::Num { value } => value.clone(),
         json::ValueKind::Bool { value } => value.to_string(),
         json::ValueKind::Null => "null".to_string(),
     }
+}
+
+/// Re-encode a cooked string. `strings = json` resolves the escapes, so a round-trip
+/// through this proves they were resolved *correctly* and not merely consistently.
+fn json_quote(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn json_text(src: &str) -> String {
@@ -79,6 +103,54 @@ fn json_parses_scalars() {
     assert_eq!(json_text("\"hi\""), "\"hi\"");
     assert_eq!(json_text("true"), "true");
     assert_eq!(json_text("null"), "null");
+}
+
+/// The value of the one string in a document that is a single string.
+fn json_str(src: &str) -> String {
+    let p = json::Parser::parse(src).unwrap_or_else(|e| panic!("failed on {src:?}: {e}"));
+    match &p.ast[p.root].kind {
+        json::ValueKind::Str { value } => value.clone(),
+        other => panic!("expected a string, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_string_dialect_resolves_the_escapes() {
+    // Expectations from json.org rather than from either runtime — a harness that only
+    // compared the two would pass on a shared mistake.
+    assert_eq!(json_str(r#""plain""#), "plain");
+    assert_eq!(json_str(r#""a\nb""#), "a\nb");
+    assert_eq!(json_str(r#""\b\f\n\r\t""#), "\u{8}\u{c}\n\r\t");
+    assert_eq!(json_str(r#""\"\\\/""#), "\"\\/");
+    assert_eq!(json_str("\"\\u0041\""), "A");
+    assert_eq!(json_str("\"\\u00e9\""), "é");
+    // A surrogate pair is one scalar, not two.
+    assert_eq!(json_str("\"\\ud83d\\ude00\""), "😀");
+    assert_eq!(json_str("\"\\ud83d\\ude00\"").chars().count(), 1);
+    // Only the escapes are resolved: text outside them is carried through as written.
+    assert_eq!(json_str("\"日本語\""), "日本語");
+}
+
+#[test]
+fn a_bad_escape_is_refused_where_it_stands() {
+    for (src, expected) in [
+        (r#""\q""#, "unknown escape `\\q`"),
+        (r#""\u00""#, "four hexadecimal digits"),
+        (r#""\ud83d""#, "unpaired surrogate escape"),
+        (r#""\udc00x""#, "unpaired surrogate escape"),
+    ] {
+        let err = json::Parser::parse(src).expect_err(src);
+        assert!(err.msg.contains(expected), "for {src}: {}", err.msg);
+        // The escape's position, not the token's — the backslash is at index 1.
+        assert_eq!(err.pos, 1, "for {src}");
+    }
+}
+
+#[test]
+fn a_dialect_owns_the_token_it_supplies() {
+    let src = "lexer { strings = json tokens { STRING = /x/ } }\nstart: STRING\n";
+    let err = pegen::compile(src).unwrap_err();
+    assert!(err.msg.contains("supplied by `strings`"), "{}", err.msg);
 }
 
 #[test]
@@ -154,9 +226,9 @@ fn the_same_lexeme_splits_differently_per_grammar() {
 #[test]
 fn declaration_order_decides_the_match() {
     // First match wins, so a prefix pattern declared first shadows a longer one.
-    let ordered = "tokens { FLOAT = /[0-9]+\\.[0-9]+/ INT = /[0-9]+/ skip = /[ ]+/ }\n\
+    let ordered = "lexer { tokens { FLOAT = /[0-9]+\\.[0-9]+/ INT = /[0-9]+/ skip = /[ ]+/ } }\n\
                    start: FLOAT ENDMARKER\n";
-    let shadowed = "tokens { INT = /[0-9]+/ FLOAT = /[0-9]+\\.[0-9]+/ skip = /[ ]+/ }\n\
+    let shadowed = "lexer { tokens { INT = /[0-9]+/ FLOAT = /[0-9]+\\.[0-9]+/ skip = /[ ]+/ } }\n\
                     start: FLOAT ENDMARKER\n";
 
     let a = pegen::compile(ordered).unwrap();
@@ -173,7 +245,7 @@ fn a_grammar_without_a_tokens_block_gets_the_built_in_set() {
 
 #[test]
 fn an_undeclared_token_is_refused() {
-    let src = "tokens { NAME = /[a-z]+/ }\nstart: NUMBER ENDMARKER\n";
+    let src = "lexer { tokens { NAME = /[a-z]+/ } }\nstart: NUMBER ENDMARKER\n";
     let err = pegen::generate_rust(src, &Options::default()).unwrap_err();
     assert!(err.msg.contains("unknown token type `NUMBER`"), "{}", err.msg);
     assert!(err.notes.iter().any(|n| n.contains("declared token types: NAME")));
@@ -181,13 +253,13 @@ fn an_undeclared_token_is_refused() {
 
 #[test]
 fn token_names_must_be_upper_case() {
-    let err = pegen::compile("tokens { num = /[0-9]+/ }\nstart: NAME\n").unwrap_err();
+    let err = pegen::compile("lexer { tokens { num = /[0-9]+/ } }\nstart: NAME\n").unwrap_err();
     assert!(err.msg.contains("must be upper case"), "{}", err.msg);
 }
 
 #[test]
 fn a_duplicate_token_is_refused() {
-    let src = "tokens { NAME = /[a-z]+/ NAME = /[A-Z]+/ }\nstart: NAME\n";
+    let src = "lexer { tokens { NAME = /[a-z]+/ NAME = /[A-Z]+/ } }\nstart: NAME\n";
     let err = pegen::compile(src).unwrap_err();
     assert!(err.msg.contains("declared more than once"), "{}", err.msg);
 }
@@ -578,6 +650,157 @@ fn unsupported_constructs_fail_at_codegen_not_at_parse() {
         assert!(pegen::compile(src).is_ok(), "{src:?} should still parse");
         let err = pegen::generate_rust(src, &Options::default()).unwrap_err();
         assert!(err.msg.contains(expected), "expected {expected:?}, got: {}", err.msg);
+    }
+}
+
+// ---- layout and brackets ------------------------------------------------------
+
+#[test]
+fn layout_reserves_the_tokens_it_synthesises() {
+    let src = "lexer { indents = python3 tokens { NAME = /[a-z]+/\n NEWLINE = /;/ } }\n\
+               start: NAME\n";
+    let err = pegen::compile(src).unwrap_err();
+    assert!(err.msg.contains("`NEWLINE` is emitted by `indents`"), "{}", err.msg);
+}
+
+#[test]
+fn a_skip_pattern_may_not_swallow_the_line_structure() {
+    // The newline is hidden inside a range rather than written as `\n`, so catching it
+    // takes a walk over the pattern rather than a look at its source.
+    for pattern in [r"[ \t\r\n]+", r"\s+", r"[\x00-\x20]+"] {
+        let src = format!(
+            "lexer {{ indents = python3 tokens {{ NAME = /[a-z]+/\n skip = /{pattern}/ }} }}\n\
+             start: NAME\n"
+        );
+        let err = pegen::compile(&src).unwrap_err();
+        assert!(
+            err.msg.contains("cannot match a newline"),
+            "for {pattern:?}: {}",
+            err.msg
+        );
+    }
+}
+
+#[test]
+fn without_layout_a_skip_pattern_may_still_take_newlines() {
+    // Every grammar that declares no `indents` relies on exactly this.
+    let src = "lexer { tokens { NAME = /[a-z]+/\n skip = /[ \\t\\r\\n]+/ } }\nstart: NAME\n";
+    assert!(pegen::compile(src).is_ok());
+}
+
+#[test]
+fn layout_token_types_are_appended_after_the_declared_ones() {
+    // Appending is what keeps a grammar's existing indices stable when `layout` is added.
+    let ir = pegen::compile(include_str!("../grammar/blocks.peg")).unwrap();
+    let out = pegen::generate_rust(include_str!("../grammar/blocks.peg"), &Options::default())
+        .unwrap();
+    assert!(ir.lexer.layout.is_some());
+    assert!(
+        out.contains(r#"const TOKEN_NAMES: &[&str] = &["NAME", "NUMBER", "NEWLINE", "INDENT", "DEDENT"]"#),
+        "{out}"
+    );
+    // Synthesised, so they carry no pattern of their own.
+    assert!(out.contains("const TOKEN_PATTERNS: &[(u32, rt::Dfa)] = &[(0, "), "{out}");
+}
+
+#[test]
+fn blocks_parses_nested_suites() {
+    let p = blocks::Parser::parse("if x:\n    while y:\n        1\n    2\n3\n").unwrap();
+    assert_eq!(
+        p.dump(),
+        "[(If test=(Name id=\"x\") body=[(While test=(Name id=\"y\") \
+         body=[(Expr value=(Num value=\"1\"))]) (Expr value=(Num value=\"2\"))]) \
+         (Expr value=(Num value=\"3\"))]"
+    );
+}
+
+#[test]
+fn brackets_let_a_construct_span_lines() {
+    // The NEWLINEs inside the argument list must not reach the parser at all.
+    let p = blocks::Parser::parse("f(1,\n  2,\n  3)\n").unwrap();
+    assert!(p.dump().contains("args=[(Num value=\"1\") (Num value=\"2\") (Num value=\"3\")]"));
+}
+
+#[test]
+fn blank_and_comment_lines_do_not_disturb_the_indent_stack() {
+    let dense = blocks::Parser::parse("if x:\n    1\n    2\n").unwrap();
+    let sparse =
+        blocks::Parser::parse("if x:\n\n    # one\n    1\n\n    # two\n    2\n\n").unwrap();
+    assert_eq!(dense.dump(), sparse.dump());
+}
+
+#[test]
+fn a_tab_advances_to_the_declared_width() {
+    // `blocks.peg` says `tab = 8`, so a tab and eight spaces are the same depth.
+    let tabbed = blocks::Parser::parse("if x:\n\t1\n").unwrap();
+    let spaced = blocks::Parser::parse("if x:\n        1\n").unwrap();
+    assert_eq!(tabbed.dump(), spaced.dump());
+}
+
+#[test]
+fn layout_and_bracket_failures_are_reported_where_they_happen() {
+    for (src, expected) in [
+        ("if x:\n    1\n  2\n", "unindent does not match any outer indentation level"),
+        ("f(1\n", "unclosed `(`"),
+        ("[1, [2]\n", "unclosed `[`"),
+    ] {
+        let err = blocks::Parser::parse(src).unwrap_err();
+        assert!(err.msg.contains(expected), "for {src:?}: {}", err.msg);
+    }
+}
+
+/// The generated layout tokeniser against the hand-written one it was generalised from.
+///
+/// The differential harness proves the Rust and Python runtimes agree with *each other*,
+/// which they would even if both were wrong the same way — the Python one was ported from
+/// the Rust one, so correlated error is the likely failure, not divergence. `meta::lexer`
+/// is an independent implementation that predates both and is covered by its own tests,
+/// so agreeing with it is the check that actually rules that out.
+#[test]
+fn the_generated_layout_matches_the_bootstrap_lexer() {
+    use pegen::meta::token::TokKind;
+    use pegen::runtime::{TokenKind, tokenize};
+
+    // Shapes valid in both lexical languages: names, numbers and punctuation, so the
+    // only thing that can differ is the layout structure itself.
+    let inputs = [
+        "a\n",
+        "a\n    b\n",
+        "a\n    b\n    c\nd\n",
+        "a\n    b\n        c\n    d\ne\n",
+        "a\n\n    # comment\n    b\n\n",
+        "a (\n    b\n) c\n",
+        "a [\n  b,\n  c\n]\n",
+        "a\n\tb\n        c\n",
+        "# leading\na\n",
+        "a",
+    ];
+
+    let layout = blocks::TABLE.layout.as_ref().expect("blocks declares layout");
+    for src in inputs {
+        let theirs: Vec<&str> = pegen::meta::lexer::lex(src)
+            .expect("the bootstrap lexer accepts these")
+            .iter()
+            .filter_map(|t| match t.kind {
+                TokKind::Newline => Some("NEWLINE"),
+                TokKind::Indent => Some("INDENT"),
+                TokKind::Dedent => Some("DEDENT"),
+                _ => None,
+            })
+            .collect();
+
+        let ours: Vec<&str> = tokenize(src, &blocks::TABLE)
+            .expect("the generated tokeniser accepts these")
+            .iter()
+            .filter_map(|t| match t.kind {
+                TokenKind::Type(k) if k == layout.newline => Some("NEWLINE"),
+                TokenKind::Type(k) if k == layout.indent => Some("INDENT"),
+                TokenKind::Type(k) if k == layout.dedent => Some("DEDENT"),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(ours, theirs, "layout differs on {src:?}");
     }
 }
 
