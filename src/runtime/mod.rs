@@ -5,11 +5,34 @@
 //! small is what makes adding a target cheap, so anything that starts accumulating here
 //! should probably be emitted into generated code instead.
 //!
-//! Scope so far: a generic [`Node`] tree, the memo cache, and a table-driven tokeniser
-//! that interprets the token definitions the grammar declares.
+//! Scope so far: a generic [`Node`] tree for grammars that declare no AST, the memo
+//! decorators, spans, and a table-driven tokeniser that interprets the token definitions
+//! the grammar declares.
+//!
+//! Nothing here knows what a rule returns. A grammar with an `ast { … }` block gets typed
+//! nodes in a generated arena; one without gets [`Node`]. Both are just `T` to the
+//! decorators below.
 
 use std::collections::HashMap;
 use std::fmt;
+
+// ---- spans ------------------------------------------------------------------
+
+/// A byte range of the source.
+///
+/// Attached to every AST node automatically, from the first and last token an
+/// alternative consumed. `PLAN.md` §4: spans are never written by hand.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+}
+
+impl fmt::Debug for Span {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}..{}", self.start, self.end)
+    }
+}
 
 
 // ---- tokens -----------------------------------------------------------------
@@ -33,6 +56,21 @@ pub struct Token {
     pub end: usize,
 }
 
+impl Token {
+    /// What `t.value` yields in an action, as opposed to `t.text`.
+    ///
+    /// The two are the same today because no token type cooks its match — a quoted
+    /// string arrives with its quotes. `value` exists as the place that cooking will
+    /// go, so grammars that mean "the value" can already say so.
+    pub fn value(&self) -> &str {
+        &self.text
+    }
+
+    pub fn span(&self) -> Span {
+        Span { start: self.start, end: self.end }
+    }
+}
+
 impl fmt::Debug for Token {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:?}({})", self.kind, self.text)
@@ -41,12 +79,14 @@ impl fmt::Debug for Token {
 
 // ---- parse tree -------------------------------------------------------------
 
-/// A generic parse tree.
+/// A generic parse tree, for a grammar that declares no `ast { … }` block.
 ///
-/// Milestone 2 ignores grammar actions entirely, so every rule produces the same shape.
-/// Milestone 4 replaces this with typed AST nodes built by the action DSL, held in an
-/// arena and referenced by index (`PLAN.md` §5). Until then the memo deep-clones this
-/// tree on every put *and* get, which makes seed-and-grow quadratic.
+/// With nothing declared there is nothing to build, so every rule produces the same
+/// shape and actions are ignored. A grammar that does declare an AST gets typed nodes in
+/// a generated arena instead, and never sees this type.
+///
+/// Note the cost this shape carries and the arena does not: the memo deep-clones the
+/// tree on every put *and* get, which makes seed-and-grow quadratic (`PLAN.md` §5).
 #[derive(Clone, PartialEq, Eq)]
 pub enum Node {
     Rule { name: &'static str, children: Vec<Node> },
@@ -106,7 +146,19 @@ impl fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
-pub type PResult = Result<Option<Node>, ParseError>;
+/// What every generated rule function returns. `T` is the rule's own declared type, or
+/// [`Node`] when the grammar declares no AST.
+pub type PResult<T> = Result<Option<T>, ParseError>;
+
+/// One rule's memo cache: `position → (end position, result)`.
+///
+/// One map per memoised rule, held by the generated parser rather than here, because the
+/// result type differs per rule. Keying by position within a rule rather than the other
+/// way round is deliberate: position-first would need one map per token, nearly all
+/// holding an entry or two, and an empty `HashMap` still costs 48 bytes — a million tiny
+/// tables instead of a handful of large ones. A rule that is not memoised has no map at
+/// all, so a grammar that memoises nothing allocates nothing.
+pub type MemoCache<T> = HashMap<usize, (usize, Option<T>)>;
 
 // ---- parser state -----------------------------------------------------------
 
@@ -116,31 +168,11 @@ pub struct ParserState {
     pos: usize,
     /// Nesting depth, used only for indenting trace output.
     pub level: usize,
-    /// `memo[rule id][pos] = (end position, result)`, grown on demand.
-    ///
-    /// Indexed by rule, not by position. Position-first would need one map per token,
-    /// nearly all holding one or two entries, and an empty `HashMap` still costs 48
-    /// bytes — a million tiny tables instead of a handful of large ones. Rules are few
-    /// and static, so a grammar that memoises nothing never allocates at all.
-    memo: Vec<HashMap<usize, (usize, Option<Node>)>>,
 }
 
 impl ParserState {
     pub fn new(tokens: Vec<Token>) -> Self {
-        ParserState { tokens, pos: 0, level: 0, memo: Vec::new() }
-    }
-
-    /// Look up a memoised result for `rule` at the cursor. An unallocated cache misses.
-    fn memo_get(&self, rule: u32) -> Option<(usize, Option<Node>)> {
-        self.memo.get(rule as usize)?.get(&self.pos).cloned()
-    }
-
-    fn memo_put(&mut self, rule: u32, at: usize, end: usize, res: Option<Node>) {
-        let rule = rule as usize;
-        if self.memo.len() <= rule {
-            self.memo.resize(rule + 1, HashMap::new());
-        }
-        self.memo[rule].insert(at, (end, res));
+        ParserState { tokens, pos: 0, level: 0 }
     }
 
     pub fn mark(&self) -> usize {
@@ -156,26 +188,37 @@ impl ParserState {
         &self.tokens[self.pos.min(self.tokens.len() - 1)]
     }
 
-    fn advance(&mut self) -> Node {
+    /// The source range spanned by everything consumed since `mark`.
+    ///
+    /// This is where a node's span comes from: the alternative's own start mark and the
+    /// cursor at the point it succeeded, so no grammar ever writes one.
+    pub fn span_from(&self, mark: usize) -> Span {
+        let last = self.tokens.len() - 1;
+        let start = self.tokens[mark.min(last)].start;
+        let end = if self.pos > mark { self.tokens[self.pos - 1].end } else { start };
+        Span { start, end }
+    }
+
+    fn advance(&mut self) -> Token {
         let t = self.peek().clone();
         if self.pos < self.tokens.len() - 1 {
             self.pos += 1;
         }
-        Node::Token(t)
+        t
     }
 
     /// Match a declared token type by its table index.
-    pub fn expect_kind(&mut self, kind: u32) -> Option<Node> {
+    pub fn expect_kind(&mut self, kind: u32) -> Option<Token> {
         if self.peek().kind == TokenKind::Type(kind) { Some(self.advance()) } else { None }
     }
 
     /// Match the end of input.
-    pub fn expect_end(&mut self) -> Option<Node> {
+    pub fn expect_end(&mut self) -> Option<Token> {
         if self.peek().kind == TokenKind::EndMarker { Some(self.advance()) } else { None }
     }
 
     /// Match a hard keyword or punctuation written `'if'` or `'+'` in the grammar.
-    pub fn expect_literal(&mut self, text: &str) -> Option<Node> {
+    pub fn expect_literal(&mut self, text: &str) -> Option<Token> {
         let t = self.peek();
         if t.kind != TokenKind::EndMarker && t.text == text {
             Some(self.advance())
@@ -186,7 +229,7 @@ impl ParserState {
 
     /// Match a soft keyword, written `"type"` — an identifier matched contextually
     /// rather than reserved. `kind` is the grammar's identifier token type.
-    pub fn expect_soft_keyword(&mut self, kind: u32, text: &str) -> Option<Node> {
+    pub fn expect_soft_keyword(&mut self, kind: u32, text: &str) -> Option<Token> {
         let t = self.peek();
         if t.kind == TokenKind::Type(kind) && t.text == text {
             Some(self.advance())
@@ -239,29 +282,41 @@ pub trait HasState {
 ///
 /// A decorator needs no macro here: the raw rule is an ordinary `fn` pointer, so the
 /// wrapper is one generated line and the loop below is written once for all rules.
-pub fn memo<P: HasState>(p: &mut P, id: u32, raw: fn(&mut P) -> PResult) -> PResult {
+///
+/// `cache` is a second `fn` pointer, reaching the one field that holds this rule's
+/// results. It has to be passed in rather than looked up by rule id, because each rule's
+/// results have that rule's own type — which is exactly what declaring the AST bought.
+pub fn memo<P: HasState, T: Clone>(
+    p: &mut P,
+    cache: fn(&mut P) -> &mut MemoCache<T>,
+    raw: fn(&mut P) -> PResult<T>,
+) -> PResult<T> {
     let mark = p.state().mark();
-    if let Some((end, res)) = p.state().memo_get(id) {
+    if let Some((end, res)) = cache(p).get(&mark).cloned() {
         p.state_mut().reset(end);
         return Ok(res);
     }
     let res = raw(p)?;
     let end = p.state().mark();
-    p.state_mut().memo_put(id, mark, end, res.clone());
+    cache(p).insert(mark, (end, res.clone()));
     Ok(res)
 }
 
 /// Blog-series `@memoize_left_rec`: seed the cache with a failure so the recursive call
 /// terminates, then re-run the body until it stops consuming more input.
-pub fn memo_left_rec<P: HasState>(p: &mut P, id: u32, raw: fn(&mut P) -> PResult) -> PResult {
+pub fn memo_left_rec<P: HasState, T: Clone>(
+    p: &mut P,
+    cache: fn(&mut P) -> &mut MemoCache<T>,
+    raw: fn(&mut P) -> PResult<T>,
+) -> PResult<T> {
     let mark = p.state().mark();
-    if let Some((end, res)) = p.state().memo_get(id) {
+    if let Some((end, res)) = cache(p).get(&mark).cloned() {
         p.state_mut().reset(end);
         return Ok(res);
     }
 
-    p.state_mut().memo_put(id, mark, mark, None);
-    let mut last: Option<Node> = None;
+    cache(p).insert(mark, (mark, None));
+    let mut last: Option<T> = None;
     let mut last_end = mark;
     loop {
         p.state_mut().reset(mark);
@@ -272,7 +327,7 @@ pub fn memo_left_rec<P: HasState>(p: &mut P, id: u32, raw: fn(&mut P) -> PResult
         }
         last = res;
         last_end = end;
-        p.state_mut().memo_put(id, mark, last_end, last.clone());
+        cache(p).insert(mark, (last_end, last.clone()));
     }
 
     p.state_mut().reset(last_end);
@@ -280,7 +335,11 @@ pub fn memo_left_rec<P: HasState>(p: &mut P, id: u32, raw: fn(&mut P) -> PResult
 }
 
 /// Trace bookkeeping around a rule. Only parsers generated with `--trace` call this.
-pub fn traced<P: HasState>(name: &str, p: &mut P, raw: fn(&mut P) -> PResult) -> PResult {
+pub fn traced<P: HasState, T>(
+    name: &str,
+    p: &mut P,
+    raw: fn(&mut P) -> PResult<T>,
+) -> PResult<T> {
     p.state().trace('>', name, 0, "");
     p.state_mut().level += 1;
     let out = raw(p);
@@ -425,42 +484,86 @@ pub fn tokenize(source: &str, table: &TokenTable) -> Result<Vec<Token>, ParseErr
     Ok(out)
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn tok(text: &str, start: usize) -> Token {
+        Token {
+            kind: TokenKind::Literal,
+            text: text.to_string(),
+            start,
+            end: start + text.len(),
+        }
+    }
+
+    /// The smallest thing the decorators accept: a cursor, one cache, and a rule body.
+    struct P {
+        s: ParserState,
+        cache: MemoCache<usize>,
+        calls: usize,
+    }
+
+    impl HasState for P {
+        fn state(&self) -> &ParserState {
+            &self.s
+        }
+        fn state_mut(&mut self) -> &mut ParserState {
+            &mut self.s
+        }
+    }
+
+    impl P {
+        fn new() -> P {
+            let tokens = vec![
+                tok("ab", 0),
+                tok("cde", 3),
+                Token { kind: TokenKind::EndMarker, text: String::new(), start: 6, end: 6 },
+            ];
+            P { s: ParserState::new(tokens), cache: MemoCache::new(), calls: 0 }
+        }
+
+        fn cache(&mut self) -> &mut MemoCache<usize> {
+            &mut self.cache
+        }
+
+        /// Consumes one token and reports how many times it has run.
+        fn body(&mut self) -> PResult<usize> {
+            self.calls += 1;
+            self.s.reset(self.s.mark() + 1);
+            Ok(Some(self.calls))
+        }
+    }
+
     #[test]
-    fn the_memo_cache_is_indexed_by_rule_and_grown_on_demand() {
-        // `[A-Za-z]+` and ` +`, by hand — the generator is what normally builds these.
-        const LETTERS: &[DfaState] = &[
-            DfaState { transitions: &[(b'A', b'Z', 1), (b'a', b'z', 1)], accepting: false },
-            DfaState { transitions: &[(b'A', b'Z', 1), (b'a', b'z', 1)], accepting: true },
-        ];
-        const SPACES: &[DfaState] = &[
-            DfaState { transitions: &[(b' ', b' ', 1)], accepting: false },
-            DfaState { transitions: &[(b' ', b' ', 1)], accepting: true },
-        ];
-        const TABLE: TokenTable = TokenTable {
-            names: &["NAME"],
-            patterns: &[(0, Dfa { states: LETTERS })],
-            skip: &[Dfa { states: SPACES }],
-            literals: &[],
-        };
-        let mut s = ParserState::new(tokenize("a b c", &TABLE).unwrap());
-        assert!(s.memo.is_empty());
+    fn a_memo_hit_replays_the_result_and_the_cursor_without_rerunning() {
+        let mut p = P::new();
 
-        assert_eq!(s.memo_get(0), None);
-        assert!(s.memo.is_empty(), "a lookup must not allocate");
+        assert_eq!(memo(&mut p, P::cache, P::body).unwrap(), Some(1));
+        assert_eq!(p.s.mark(), 1, "the body consumed a token");
 
-        // Grows to the rule id, never to the input length.
-        s.memo_put(1, 0, 4, None);
-        assert_eq!(s.memo.len(), 2);
-        assert!(s.memo.len() < s.tokens.len());
-        assert_eq!(s.memo_get(1), Some((4, None)));
+        // Same position again: the body must not run, and the cursor must land where it
+        // did the first time.
+        p.s.reset(0);
+        assert_eq!(memo(&mut p, P::cache, P::body).unwrap(), Some(1));
+        assert_eq!(p.calls, 1, "a hit re-ran the body");
+        assert_eq!(p.s.mark(), 1);
 
-        // A different position under the same rule reuses the one map.
-        s.memo_put(1, 2, 5, None);
-        assert_eq!(s.memo.len(), 2);
-        assert_eq!(s.memo[1].len(), 2);
+        // A different position is a miss, and shares the one map.
+        assert_eq!(memo(&mut p, P::cache, P::body).unwrap(), Some(2));
+        assert_eq!(p.cache.len(), 2);
+    }
+
+    #[test]
+    fn a_span_covers_from_the_mark_to_the_last_token_consumed() {
+        let mut p = P::new();
+        let mark = p.s.mark();
+
+        // Nothing consumed yet: an empty span at the cursor, not a backwards one.
+        assert_eq!(p.s.span_from(mark), Span { start: 0, end: 0 });
+
+        p.s.reset(2);
+        assert_eq!(p.s.span_from(mark), Span { start: 0, end: 6 });
     }
 }

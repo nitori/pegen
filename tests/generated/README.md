@@ -20,6 +20,14 @@ from the grammar and asserts the result matches byte for byte.
 compiled and run. One grammar is enough, and calc is the one whose traced output also
 covers tracing composed over `memo_left_rec`.
 
+`actions_parser.rs` comes from `tests/fixtures/actions.peg` rather than from `grammar/`.
+It is not a language anyone would use; it exists because no real grammar here writes
+`++`, `::`, `??`, `flatten` or a projection, and those emitter paths need to be compiled
+and run by something.
+
+`expr.peg` declares no `ast { … }` block, so its parser is the one that still builds a
+generic `Node` tree — which keeps that path compiled too.
+
 To refresh after changing the emitter or a grammar:
 
 ```sh
@@ -27,6 +35,7 @@ cargo run -- gen-rust grammar/json.peg > tests/generated/json_parser.rs
 cargo run -- gen-rust grammar/expr.peg > tests/generated/expr_parser.rs
 cargo run -- gen-rust grammar/calc.peg > tests/generated/calc_parser.rs
 cargo run -- gen-rust --trace grammar/calc.peg > tests/generated/calc_traced_parser.rs
+cargo run -- gen-rust tests/fixtures/actions.peg > tests/generated/actions_parser.rs
 ```
 
 `.gitattributes` marks them `linguist-generated -diff`, so they collapse in review and do

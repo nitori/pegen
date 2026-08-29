@@ -26,44 +26,97 @@ mod calc_traced {
     include!("generated/calc_traced_parser.rs");
 }
 
+/// The action-DSL coverage grammar. `tests/actions.rs` checks that it type-checks; this
+/// is where the *emitter* for `++`, `::`, `??`, `flatten` and projection gets compiled,
+/// since no real grammar here uses them.
+mod actions {
+    include!("generated/actions_parser.rs");
+}
+
 // ---- generated parsers actually parse ---------------------------------------
 
-fn json_sexp(src: &str) -> String {
+/// Render a parsed document back to compact JSON.
+///
+/// `json.peg` declares an AST, so the parser hands back the nodes its actions built —
+/// `Object`, `Member`, `Str` — not a generic tree of rule names. Rendering exercises
+/// every variant and every field, which makes a round-trip a stronger assertion than
+/// any single-shape comparison: a `Str` whose value went missing cannot survive it.
+fn json_render(ast: &json::Ast, r: json::ValueRef) -> String {
+    match &ast[r].kind {
+        json::ValueKind::Object { members } => {
+            let inner: Vec<String> = members
+                .iter()
+                .map(|m| {
+                    let m = &ast[*m];
+                    format!("{}:{}", m.key, json_render(ast, m.value))
+                })
+                .collect();
+            format!("{{{}}}", inner.join(","))
+        }
+        json::ValueKind::Array { items } => {
+            let inner: Vec<String> = items.iter().map(|i| json_render(ast, *i)).collect();
+            format!("[{}]", inner.join(","))
+        }
+        // `.value` is the token's text, so a string keeps its quotes and the render is
+        // valid JSON again.
+        json::ValueKind::Str { value } | json::ValueKind::Num { value } => value.clone(),
+        json::ValueKind::Bool { value } => value.to_string(),
+        json::ValueKind::Null => "null".to_string(),
+    }
+}
+
+fn json_text(src: &str) -> String {
     match json::Parser::parse(src) {
-        Ok(node) => node.sexp(),
+        Ok(p) => json_render(&p.ast, p.root),
         Err(e) => panic!("failed to parse {src:?}: {e}"),
     }
 }
 
 #[test]
 fn json_parses_scalars() {
-    // Node names are *rule* names: actions are ignored at this milestone, so the tree
-    // says `value`, not the `Num`/`Str` the grammar's actions name.
-    assert_eq!(json_sexp("42"), "(start (value 42) <EndMarker>)");
-    assert_eq!(json_sexp("\"hi\""), "(start (value \"hi\") <EndMarker>)");
-    assert_eq!(json_sexp("true"), "(start (value true) <EndMarker>)");
-    assert_eq!(json_sexp("null"), "(start (value null) <EndMarker>)");
+    // Each of these is a different `Value` variant, built by a different action.
+    assert_eq!(json_text("42"), "42");
+    assert_eq!(json_text("\"hi\""), "\"hi\"");
+    assert_eq!(json_text("true"), "true");
+    assert_eq!(json_text("null"), "null");
 }
 
 #[test]
 fn json_parses_a_nested_document() {
-    let sexp = json_sexp(r#"{"a": [1, 2, {"b": null}], "c": true}"#);
-    // Both members of the outer object, and all three array elements, must appear.
-    assert!(sexp.contains("\"a\""), "{sexp}");
-    assert!(sexp.contains("\"c\""), "{sexp}");
-    assert!(sexp.contains("\"b\""), "{sexp}");
+    // A full round-trip: every member, element and scalar has to come back in order.
+    assert_eq!(
+        json_text(r#"{"a": [1, 2, {"b": null}], "c": true}"#),
+        r#"{"a":[1,2,{"b":null}],"c":true}"#
+    );
 }
 
 #[test]
 fn gather_produces_a_flat_list_without_separators() {
-    // `','.value+` desugars to `_gather_N: value _loop0_M`; the generated code splices
-    // the loop's children, so three elements give one flat list and the commas are gone.
-    let sexp = json_sexp("[1, 2, 3]");
-    assert_eq!(sexp.matches(',').count(), 0, "separators leaked into the tree: {sexp}");
-    assert!(
-        sexp.contains("(_gather_4 (value 1) (value 2) (value 3))"),
-        "expected a flat three-element list, got: {sexp}"
-    );
+    // `','.value+` desugars to `_gather_N: value _loop0_M`. The separator is dropped and
+    // the two halves are spliced, so the field holds three elements and not a pair.
+    let p = json::Parser::parse("[1, 2, 3]").unwrap();
+    let json::ValueKind::Array { items } = &p.ast[p.root].kind else {
+        panic!("expected an array");
+    };
+    assert_eq!(items.len(), 3, "expected a flat three-element list");
+    assert_eq!(json_render(&p.ast, p.root), "[1,2,3]");
+}
+
+#[test]
+fn nodes_carry_the_span_of_what_they_matched() {
+    // Spans are attached by the generator, never written in the grammar.
+    let src = r#"{"a": [1, 22]}"#;
+    let p = json::Parser::parse(src).unwrap();
+
+    let root = &p.ast[p.root];
+    assert_eq!((root.span.start, root.span.end), (0, src.len()));
+
+    let json::ValueKind::Object { members } = &root.kind else { panic!("expected an object") };
+    let json::ValueKind::Array { items } = &p.ast[p.ast[members[0]].value].kind else {
+        panic!("expected an array")
+    };
+    let second = &p.ast[items[1]];
+    assert_eq!(&src[second.span.start..second.span.end], "22");
 }
 
 #[test]
@@ -85,8 +138,8 @@ fn json_rejects_malformed_input() {
 fn json_lexes_negative_numbers_as_one_token() {
     // The milestone 3 case. `NUMBER` owns its leading `-` in json.peg, so this is one
     // token; the hand-written tokeniser it replaced always made `-` an operator.
-    assert_eq!(json_sexp("-1.5"), "(start (value -1.5) <EndMarker>)");
-    assert_eq!(json_sexp("[-1, 2e10, -3.5e-2]").matches('-').count(), 3);
+    assert_eq!(json_text("-1.5"), "-1.5");
+    assert_eq!(json_text("[-1, 2e10, -3.5e-2]"), "[-1,2e10,-3.5e-2]");
 }
 
 #[test]
@@ -141,9 +194,31 @@ fn a_duplicate_token_is_refused() {
 
 // ---- left recursion ----------------------------------------------------------
 
+/// `1 - 2 - 3` as `(- (- 1 2) 3)`. Written over the declared AST, so the shape it
+/// reports is the shape the actions built rather than the shape of the rules.
+fn calc_render(ast: &calc::Ast, r: calc::ExprRef) -> String {
+    match &ast[r].kind {
+        calc::ExprKind::BinOp { left, op, right } => {
+            let op = match op {
+                calc::Operator::Add => "+",
+                calc::Operator::Sub => "-",
+                calc::Operator::Mul => "*",
+                calc::Operator::Div => "/",
+            };
+            format!("({op} {} {})", calc_render(ast, *left), calc_render(ast, *right))
+        }
+        calc::ExprKind::UnaryOp { op, operand } => {
+            let calc::Unaryop::Neg = op;
+            format!("(neg {})", calc_render(ast, *operand))
+        }
+        calc::ExprKind::Num { value } => value.clone(),
+        calc::ExprKind::Name { id } => id.clone(),
+    }
+}
+
 fn calc_sexp(src: &str) -> String {
     match calc::Parser::parse(src) {
-        Ok(node) => node.sexp(),
+        Ok(p) => calc_render(&p.ast, p.root),
         Err(e) => panic!("failed to parse {src:?}: {e}"),
     }
 }
@@ -152,18 +227,15 @@ fn calc_sexp(src: &str) -> String {
 fn left_recursion_produces_a_left_leaning_tree() {
     // The whole point: `1 - 2 - 3` must group as `(1 - 2) - 3`, so the nested `expr`
     // sits on the left. A repetition rewrite cannot express this.
-    let sexp = calc_sexp("1 - 2 - 3");
-    assert!(sexp.starts_with("(start (expr (expr (expr (term"), "{sexp}");
-    assert!(sexp.ends_with("3)))) <EndMarker>)"), "{sexp}");
+    assert_eq!(calc_sexp("1 - 2 - 3"), "(- (- 1 2) 3)");
 }
 
 #[test]
 fn precedence_survives_left_recursion() {
     // `*` binds tighter, so the multiplication must be nested under the addition.
-    let sexp = calc_sexp("1 + 2 * 3");
-    let add = sexp.find('+').expect("no +");
-    let mul = sexp.find('*').expect("no *");
-    assert!(add < mul, "`*` should be deeper than `+`: {sexp}");
+    assert_eq!(calc_sexp("1 + 2 * 3"), "(+ 1 (* 2 3))");
+    assert_eq!(calc_sexp("(1 + 2) * 3"), "(* (+ 1 2) 3)");
+    assert_eq!(calc_sexp("-a / b"), "(/ (neg a) b)");
 }
 
 #[test]
@@ -190,10 +262,13 @@ fn seed_and_grow_terminates_on_deep_input() {
 #[test]
 fn the_traced_variant_parses_identically() {
     // Tracing must be observation only. It also proves the `--trace` emitter compiles.
+    // The two modules declare distinct types, so the arenas are compared by their debug
+    // rendering — which names the same variants and fields in both.
     for src in ["1 - 2 - 3", "1 + 2 * 3", "(1 + 2) * 3", "-x"] {
-        let plain = calc::Parser::parse(src).unwrap().sexp();
-        let traced = calc_traced::Parser::parse(src).unwrap().sexp();
-        assert_eq!(plain, traced, "{src}");
+        let plain = calc::Parser::parse(src).unwrap();
+        let traced = calc_traced::Parser::parse(src).unwrap();
+        assert_eq!(format!("{:?}", plain.ast), format!("{:?}", traced.ast), "{src}");
+        assert_eq!(plain.root.0, traced.root.0, "{src}");
     }
 }
 
@@ -201,16 +276,18 @@ fn the_traced_variant_parses_identically() {
 fn the_memo_flag_emits_a_cache_layer_and_nothing_else_does() {
     let out = pegen::generate_rust("start: e ENDMARKER\ne (memo): NAME\n", &Options::default())
         .unwrap();
-    assert!(out.contains("rt::memo(self, 1, Self::r_e_body)"), "{out}");
-    // Opt-in: an unflagged rule is a single function, with no body split at all.
+    assert!(out.contains("rt::memo(self, Self::m_r_e, Self::r_e_body)"), "{out}");
+    // Opt-in: an unflagged rule is a single function, with no body split at all, and
+    // there is no cache field for it either.
     assert!(!out.contains("r_start_body"), "{out}");
+    assert!(!out.contains("m_r_start"), "{out}");
 
     // The third traced shape. `calc_traced` compiles the other two; no checked-in
     // grammar combines `--trace` with a plain `(memo)` rule, so assert it here.
     let opts = Options { trace: true, ..Default::default() };
     let traced = pegen::generate_rust("start: e ENDMARKER\ne (memo): NAME\n", &opts).unwrap();
     assert!(
-        traced.contains("rt::traced(\"e\", self, |_p| rt::memo(_p, 1, Self::r_e_body))"),
+        traced.contains("rt::traced(\"e\", self, |_p| rt::memo(_p, Self::m_r_e, Self::r_e_body))"),
         "{traced}"
     );
 }
@@ -282,6 +359,56 @@ fn optional_items_are_absent_from_the_tree_when_unmatched() {
     assert!(with.len() > without.len());
 }
 
+// ---- the action DSL, compiled and run ---------------------------------------
+
+#[test]
+fn a_default_supplies_a_value_when_the_optional_did_not_match() {
+    // `v=[expr] { Let(name: …, value: v ?? Num(value: "0")) }`
+    let present = actions::Parser::parse("let x = 7").unwrap();
+    let absent = actions::Parser::parse("let x =").unwrap();
+
+    let value_of = |p: &actions::Parsed| -> String {
+        // `module` is a product type, so its fields sit on the struct itself.
+        let items = &p.ast[p.root].items;
+        let actions::ItemKind::Let { value, .. } = p.ast[items[0]].kind else {
+            panic!("expected a let")
+        };
+        match &p.ast[value].kind {
+            actions::ExprKind::Num { value } => value.clone(),
+            other => panic!("expected a number, got {other:?}"),
+        }
+    };
+
+    assert_eq!(value_of(&present), "7");
+    assert_eq!(value_of(&absent), "0", "the default should have been built");
+}
+
+#[test]
+fn flatten_collapses_a_list_of_lists() {
+    // `group_items: a=item_run+ { flatten(a) }`, where each run is itself a list.
+    let p = actions::Parser::parse("group { let a = 1 let b = 2 let c = 3 }").unwrap();
+    let top = &p.ast[p.root].items;
+    let actions::ItemKind::Group { items } = &p.ast[top[0]].kind else {
+        panic!("expected a group")
+    };
+    assert_eq!(items.len(), 3, "flatten should have produced one flat list");
+}
+
+#[test]
+fn an_empty_list_literal_satisfies_a_list_field() {
+    // `Call(name: …, args: a ?? [])` with no arguments present.
+    let p = actions::Parser::parse("let f = call g()").unwrap();
+    let items = &p.ast[p.root].items;
+    let actions::ItemKind::Let { value, .. } = p.ast[items[0]].kind else {
+        panic!("expected a let")
+    };
+    let actions::ExprKind::Call { name, args } = &p.ast[value].kind else {
+        panic!("expected a call")
+    };
+    assert_eq!(name, "g");
+    assert!(args.is_empty());
+}
+
 // ---- the checked-in output stays current ------------------------------------
 
 #[test]
@@ -313,6 +440,12 @@ fn regenerating_is_byte_identical() {
             include_str!("generated/calc_traced_parser.rs"),
             &traced,
             "tests/generated/calc_traced_parser.rs",
+        ),
+        (
+            include_str!("fixtures/actions.peg"),
+            include_str!("generated/actions_parser.rs"),
+            &plain,
+            "tests/generated/actions_parser.rs",
         ),
     ] {
         let fresh = pegen::generate_rust(grammar, opts).expect("grammar should generate");
@@ -367,19 +500,18 @@ fn unsupported_constructs_fail_at_codegen_not_at_parse() {
 #[test]
 fn the_json_parser_reads_a_whole_file() {
     let src = include_str!("fixtures/sample.json");
-    let sexp = match json::Parser::parse(src) {
-        Ok(node) => node.sexp(),
-        Err(e) => panic!("failed to parse sample.json: {e}"),
-    };
+    let text = json_text(src);
 
     // Multi-byte text survives the byte-oriented tokeniser intact.
-    assert!(sexp.contains("héllo wörld ☃ 😀 日本語"), "unicode was mangled");
+    assert!(text.contains("héllo wörld ☃ 😀 日本語"), "unicode was mangled");
     // A `\"` inside a string must not end it.
-    assert!(sexp.contains(r#"quote:\" backslash:\\"#), "escapes were mangled");
+    assert!(text.contains(r#"quote:\" backslash:\\"#), "escapes were mangled");
     // Every member of the top-level object is present.
     for key in ["name", "version", "released", "homepage", "tags", "numbers", "deep"] {
-        assert!(sexp.contains(&format!("\"{key}\"")), "lost member `{key}`");
+        assert!(text.contains(&format!("\"{key}\":")), "lost member `{key}`");
     }
+    // Re-parsing the render must give the same document back.
+    assert_eq!(json_text(&text), text, "the render is not valid JSON");
 }
 
 #[test]

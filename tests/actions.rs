@@ -376,6 +376,87 @@ fn the_shipped_grammars_type_check() {
     }
 }
 
+// ---- what the declarations become in Rust ------------------------------------
+
+fn emit(src: &str) -> pegen::Result<String> {
+    pegen::generate_rust(src, &pegen::backend::rust::Options::default())
+}
+
+#[test]
+fn a_type_name_becomes_upper_camel_case() {
+    let out = emit("ast { expr_context = Load | Store }\nstart[expr_context]: 'x' { Load }\n")
+        .unwrap();
+    assert!(out.contains("pub enum ExprContext { Load, Store }"), "{out}");
+    // Field-less throughout, so it is a plain value rather than an arena handle.
+    assert!(!out.contains("ExprContextRef"), "{out}");
+}
+
+#[test]
+fn a_type_with_fields_gets_an_arena_and_a_handle() {
+    let out = emit("ast { e = E(string s) }\nstart[e]: a=NAME { E(s: a.text) }\n").unwrap();
+    assert!(out.contains("pub struct ERef(pub u32);"), "{out}");
+    assert!(out.contains("pub e: Vec<E>,"), "{out}");
+    assert!(out.contains("fn alloc_e(&mut self, node: E) -> ERef"), "{out}");
+    assert!(out.contains("impl std::ops::Index<ERef> for Ast"), "{out}");
+}
+
+#[test]
+fn a_reserved_word_is_escaped_rather_than_emitted_raw() {
+    // `Python.asdl` renames `else` to `orelse` by hand for exactly this reason. A
+    // generator that ignores it emits code that does not compile.
+    // A product declaration, so the field lands on a struct.
+    let product = emit("ast { s = (string type) }\nstart[s]: a=NAME { s(type: a.text) }\n")
+        .unwrap();
+    assert!(product.contains("pub r#type: String,"), "{product}");
+    assert!(product.contains("r#type: _f0"), "{product}");
+
+    // And on a variant of a sum.
+    let sum = emit("ast { s = S(string type) | T }\nstart[s]: a=NAME { S(type: a.text) }\n")
+        .unwrap();
+    assert!(sum.contains("S { r#type: String }"), "{sum}");
+}
+
+#[test]
+fn a_name_no_raw_identifier_can_carry_is_refused() {
+    let err = emit("ast { s = S(string self) }\nstart[s]: a=NAME { S(self: a.text) }\n")
+        .unwrap_err();
+    assert!(err.msg.contains("cannot be spelled as a Rust identifier"), "{}", err.msg);
+}
+
+#[test]
+fn two_types_that_would_collide_in_rust_are_refused() {
+    let camel = emit("ast { expr = A\n Expr = B }\nstart[expr]: 'x' { A }\n").unwrap_err();
+    assert!(camel.msg.contains("would both be `Expr`"), "{}", camel.msg);
+
+    // Distinct in Rust, but they would want the same arena slot.
+    let arena = emit("ast { FOO = A(string x)\n Foo = B(string y) }\nstart[FOO]: a=NAME { A(x: a.text) }\n")
+        .unwrap_err();
+    assert!(arena.msg.contains("share the arena slot"), "{}", arena.msg);
+}
+
+#[test]
+fn a_rule_must_say_what_it_produces_before_it_can_be_emitted() {
+    // Checking tolerates a missing annotation; codegen cannot, because the function
+    // needs a return type. The line is drawn where every other unsupported construct
+    // draws it — at codegen, not at parse.
+    let src = "ast { e = E }\nstart: a=NAME { E() }\n";
+    assert!(pegen::compile(src).is_ok(), "it should still compile to IR");
+    let err = emit(src).unwrap_err();
+    assert!(err.msg.contains("needs a `[type]` annotation"), "{}", err.msg);
+}
+
+#[test]
+fn a_group_whose_alternatives_disagree_cannot_be_emitted() {
+    // `(a | b)` has no declaration to hold it to, so its type has to be inferred — and
+    // there is nothing to infer when the branches produce different things.
+    let src = "ast { a = A(string s)\n b = B(string s) }\n\
+               start[a]: x=(p | q) { x }\n\
+               p[a]: t=NAME { A(s: t.text) }\n\
+               q[b]: t=NAME { B(s: t.text) }\n";
+    let err = emit(src).unwrap_err();
+    assert!(err.msg.contains("cannot work out what"), "{}", err.msg);
+}
+
 #[test]
 fn schema_build_is_reachable_on_its_own() {
     // The schema is a public type, so a backend can read the declarations without going

@@ -54,8 +54,8 @@ pub struct Ir {
     pub rules: Vec<Rule>,
     pub start: RuleId,
     /// The declared AST, when the grammar has an `ast { … }` block. Actions have already
-    /// been checked against it; emitting its types is milestone 4's second half, and
-    /// until then only the generic `Node` tree exists.
+    /// been checked against it, and a backend emits its types. Without one there is
+    /// nothing to build, so the backend falls back to a generic tree.
     pub schema: Option<crate::ast::Schema>,
 }
 
