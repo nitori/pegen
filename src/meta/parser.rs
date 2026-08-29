@@ -162,7 +162,7 @@ impl<'a> Parser<'a> {
         }
 
         let end = self.peek().span;
-        Ok(Grammar { metas, tokens, ast, rules, span: start.to(end) })
+        Ok(Grammar { source: self.source.to_string(), metas, tokens, ast, rules, span: start.to(end) })
     }
 
     /// ```text

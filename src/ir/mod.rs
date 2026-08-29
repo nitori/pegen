@@ -46,6 +46,9 @@ pub struct Meta {
 
 #[derive(Clone, Debug)]
 pub struct Ir {
+    /// The grammar file, kept so spans can be resolved back to what was written. A
+    /// backend that wants to quote an alternative should not have to reconstruct it.
+    pub source: String,
     pub metas: Vec<Meta>,
     /// Declared token types, in source order. Empty when the grammar has no `tokens`
     /// block, which means the backend's built-in set applies.

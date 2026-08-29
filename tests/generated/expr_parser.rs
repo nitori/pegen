@@ -178,7 +178,7 @@ impl Parser {
     fn r_atom(&mut self) -> PResult<Node> {
         let _mark = self.s.mark();
 
-        // NAME '(' args? ')'
+        // NAME '(' [args] ')'
         'alt0: {
             let Some(v0) = self.s.expect_kind(0 /* NAME */).map(Node::Token) else { break 'alt0; };
             let Some(v1) = self.s.expect_literal("(").map(Node::Token) else { break 'alt0; };

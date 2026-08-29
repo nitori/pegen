@@ -12,6 +12,9 @@ use crate::meta::token::Token;
 
 #[derive(Clone, Debug)]
 pub struct Grammar {
+    /// The grammar file itself. Every span here is a byte range into this, which is what
+    /// lets a later stage quote the source rather than reconstruct it.
+    pub source: String,
     pub metas: Vec<Meta>,
     /// Contents of the `tokens { … }` block. Empty when the grammar declares none, in
     /// which case the backend falls back to its built-in token set.

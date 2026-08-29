@@ -544,7 +544,7 @@ const SKIP_PATTERNS: &[rt::Dfa] = &[{skip_patterns}];
         self.out.push_str("        let _mark = self.s.mark();\n");
 
         for (i, alt) in rule.alts.iter().enumerate() {
-            let _ = write!(self.out, "\n        // {}\n", self.describe(alt));
+            let _ = write!(self.out, "\n        // {}\n", self.describe(rule, alt));
             let _ = write!(self.out, "        'alt{i}: {{\n");
 
             let bound = self.emit_items(alt, i, 3, rule)?;
@@ -639,7 +639,7 @@ const SKIP_PATTERNS: &[rt::Dfa] = &[{skip_patterns}];
             // {}
             'alt0: {{
 ",
-            self.describe(alt)
+            self.describe(rule, alt)
         );
 
         let bound = self.emit_items(alt, 0, 4, rule)?;
@@ -849,14 +849,38 @@ const SKIP_PATTERNS: &[rt::Dfa] = &[{skip_patterns}];
     /// A short rendering of an alternative, emitted as a comment above its code — the
     /// same courtesy `parser.c` extends, and what makes generated output navigable.
     ///
-    /// Synthetic rules are expanded back into the notation they came from, so the
-    /// comment says `factor (mul_op factor)*` and not `factor _loop0_4`. A reader
-    /// comparing generated code against the grammar should not have to chase a
-    /// `_loop0_N` to find out what it was. This terminates because the desugarer numbers
-    /// synthetic rules bottom-up: one can only refer to lower-numbered ones.
-    fn describe(&self, alt: &Alt) -> String {
+    /// A declared alternative is **quoted from the grammar file**, because that is the
+    /// one rendering guaranteed to match what the author wrote. Reconstructing it from
+    /// the desugared items cannot: `[args]` and `args?` are the same thing by the time
+    /// the backend sees them, so the brackets are already gone.
+    fn describe(&self, rule: &Rule, alt: &Alt) -> String {
+        if rule.kind == RuleKind::Declared
+            && let Some(text) = self.quote(alt)
+        {
+            return text;
+        }
+        // A synthetic rule has no source of its own — its span covers the construct it
+        // was lifted out of, not this alternative — so rebuild it from the items.
+        self.describe_items(alt)
+    }
+
+    /// An alternative rebuilt from its desugared items, for the rules nobody wrote.
+    fn describe_items(&self, alt: &Alt) -> String {
         let parts: Vec<String> = alt.items.iter().map(|i| self.describe_item(i)).collect();
         parts.join(" ")
+    }
+
+    /// The alternative as written, minus its action, on one line.
+    fn quote(&self, alt: &Alt) -> Option<String> {
+        let end = match &alt.action {
+            Some(a) => a.span.start.offset,
+            None => alt.span.end.offset,
+        };
+        let text = self.ir.source.get(alt.span.start.offset..end)?;
+        // An alternative may be spread over several lines when a group is; the comment
+        // is one line either way.
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        (!text.is_empty()).then_some(text)
     }
 
     fn describe_item(&self, item: &Item) -> String {
@@ -906,7 +930,7 @@ const SKIP_PATTERNS: &[rt::Dfa] = &[{skip_patterns}];
     fn describe_element(&self, rule: &Rule) -> String {
         match rule.alts[0].items.as_slice() {
             [one] => self.describe_kind(&one.kind),
-            _ => format!("({})", self.describe(&rule.alts[0])),
+            _ => format!("({})", self.describe_items(&rule.alts[0])),
         }
     }
 
@@ -925,7 +949,7 @@ const SKIP_PATTERNS: &[rt::Dfa] = &[{skip_patterns}];
     }
 
     fn describe_alts(&self, rule: &Rule) -> String {
-        rule.alts.iter().map(|a| self.describe(a)).collect::<Vec<_>>().join(" | ")
+        rule.alts.iter().map(|a| self.describe_items(a)).collect::<Vec<_>>().join(" | ")
     }
 }
 

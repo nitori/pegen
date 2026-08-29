@@ -51,7 +51,7 @@ impl Parser {
     fn r_start(&mut self) -> PResult<ModuleRef> {
         let _mark = self.s.mark();
 
-        // a=item* ENDMARKER
+        // a=item* $
         'alt0: {
             let Some(v0) = self.r__loop0_1()? else { break 'alt0; };
             let Some(v1) = self.s.expect_end() else { break 'alt0; };
@@ -66,7 +66,7 @@ impl Parser {
     fn r_item(&mut self) -> PResult<ItemRef> {
         let _mark = self.s.mark();
 
-        // 'let' n=NAME '=' v=expr?
+        // 'let' n=NAME '=' v=[expr]
         'alt0: {
             let Some(v0) = self.s.expect_literal("let") else { break 'alt0; };
             let Some(v1) = self.s.expect_kind(0 /* NAME */) else { break 'alt0; };
@@ -122,7 +122,7 @@ impl Parser {
     fn r_expr(&mut self) -> PResult<ExprRef> {
         let _mark = self.s.mark();
 
-        // 'call' n=NAME '(' a=args? ')'
+        // 'call' n=NAME '(' a=[args] ')'
         'alt0: {
             let Some(v0) = self.s.expect_literal("call") else { break 'alt0; };
             let Some(v1) = self.s.expect_kind(0 /* NAME */) else { break 'alt0; };

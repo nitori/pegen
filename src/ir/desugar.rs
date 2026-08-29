@@ -85,7 +85,14 @@ pub fn desugar(grammar: &cst::Grammar) -> Result<Ir> {
     debug_assert!(rules.iter().enumerate().all(|(i, r)| r.id.0 == i));
 
     // The schema is attached by `crate::compile`, which is where checking happens.
-    Ok(Ir { metas, tokens: tokens(grammar)?, rules, start, schema: None })
+    Ok(Ir {
+        source: grammar.source.clone(),
+        metas,
+        tokens: tokens(grammar)?,
+        rules,
+        start,
+        schema: None,
+    })
 }
 
 struct Desugar<'a> {

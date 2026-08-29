@@ -416,16 +416,34 @@ fn an_alternative_is_commented_with_the_notation_it_came_from() {
     // The comment exists so a reader can line generated code up against the grammar.
     // Naming a synthetic rule defeats that: `factor _loop0_4` sends them looking for a
     // rule the grammar never mentions.
-    let out = pegen::generate_rust(include_str!("../grammar/expr.peg"), &Options::default())
-        .unwrap();
+    //
+    // Declared alternatives are quoted from the grammar file, so every one of these is
+    // the source line verbatim — including `[args]`, which no reconstruction could
+    // recover, because a one-item optional group and `args?` desugar to the same thing.
+    let grammar = include_str!("../grammar/expr.peg");
+    let out = pegen::generate_rust(grammar, &Options::default()).unwrap();
 
     for expected in [
-        "// term (add_op term)*",   // `e*` over a group
+        "// term (add_op term)*",     // `e*` over a group
         "// factor (mul_op factor)*",
-        "// atom ['**' factor]",    // an optional group keeps its brackets
-        "// ','.expression+",       // a gather, reassembled from its two rules
+        "// atom ['**' factor]",
+        "// NAME '(' [args] ')'",     // the brackets are in the source, so they survive
+        "// ','.expression+",
     ] {
         assert!(out.contains(expected), "missing comment `{expected}`");
+    }
+
+    // Every declared alternative appears verbatim somewhere in the grammar.
+    for line in out.lines().filter(|l| l.starts_with("        // ")) {
+        let text = line.trim_start().trim_start_matches("// ");
+        if grammar.contains(text) {
+            continue;
+        }
+        // The rest are synthetic rules, which have no source of their own.
+        assert!(
+            text.starts_with('(') || text.contains('*') || text.contains('+'),
+            "unquoted comment that is not a rebuilt synthetic rule: {text}"
+        );
     }
 
     // No synthetic rule name appears in one. Alternative comments are the indented
