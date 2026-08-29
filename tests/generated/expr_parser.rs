@@ -64,7 +64,7 @@ impl Parser {
     fn r_expression(&mut self) -> PResult<Node> {
         let _mark = self.s.mark();
 
-        // term _loop0_2
+        // term (add_op term)*
         'alt0: {
             let Some(v0) = self.r_term()? else { break 'alt0; };
             let Some(v1) = self.r__loop0_2()? else { break 'alt0; };
@@ -101,7 +101,7 @@ impl Parser {
     fn r_term(&mut self) -> PResult<Node> {
         let _mark = self.s.mark();
 
-        // factor _loop0_4
+        // factor (mul_op factor)*
         'alt0: {
             let Some(v0) = self.r_factor()? else { break 'alt0; };
             let Some(v1) = self.r__loop0_4()? else { break 'alt0; };
@@ -161,7 +161,7 @@ impl Parser {
     fn r_power(&mut self) -> PResult<Node> {
         let _mark = self.s.mark();
 
-        // atom _tmp_5?
+        // atom ['**' factor]
         'alt0: {
             let Some(v0) = self.r_atom()? else { break 'alt0; };
             let v1 = self.r__tmp_5()?;
@@ -225,7 +225,7 @@ impl Parser {
     fn r_args(&mut self) -> PResult<Node> {
         let _mark = self.s.mark();
 
-        // _gather_7
+        // ','.expression+
         'alt0: {
             let Some(v0) = self.r__gather_7()? else { break 'alt0; };
             let _children: Vec<Node> = vec![v0];
@@ -256,7 +256,7 @@ impl Parser {
         let mut _items: Vec<Node> = Vec::new();
         'outer: loop {
             let _mark = self.s.mark();
-            // _tmp_1
+            // (add_op term)
             'alt0: {
                 let Some(v0) = self.r__tmp_1()? else { break 'alt0; };
                 _items.push(v0);
@@ -289,7 +289,7 @@ impl Parser {
         let mut _items: Vec<Node> = Vec::new();
         'outer: loop {
             let _mark = self.s.mark();
-            // _tmp_3
+            // (mul_op factor)
             'alt0: {
                 let Some(v0) = self.r__tmp_3()? else { break 'alt0; };
                 _items.push(v0);
@@ -339,7 +339,7 @@ impl Parser {
     fn r__gather_7(&mut self) -> PResult<Node> {
         let _mark = self.s.mark();
 
-        // expression _loop0_6
+        // expression (',' expression)*
         'alt0: {
             let Some(v0) = self.r_expression()? else { break 'alt0; };
             let Some(v1) = self.r__loop0_6()? else { break 'alt0; };

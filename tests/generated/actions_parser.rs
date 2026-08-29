@@ -51,7 +51,7 @@ impl Parser {
     fn r_start(&mut self) -> PResult<ModuleRef> {
         let _mark = self.s.mark();
 
-        // a=_loop0_1 ENDMARKER
+        // a=item* ENDMARKER
         'alt0: {
             let Some(v0) = self.r__loop0_1()? else { break 'alt0; };
             let Some(v1) = self.s.expect_end() else { break 'alt0; };
@@ -94,7 +94,7 @@ impl Parser {
     fn r_group_items(&mut self) -> PResult<Vec<ItemRef>> {
         let _mark = self.s.mark();
 
-        // a=_loop1_2
+        // a=item_run+
         'alt0: {
             let Some(v0) = self.r__loop1_2()? else { break 'alt0; };
             let _span = self.s.span_from(_mark);
@@ -108,7 +108,7 @@ impl Parser {
     fn r_item_run(&mut self) -> PResult<Vec<ItemRef>> {
         let _mark = self.s.mark();
 
-        // a=_loop1_3
+        // a=item+
         'alt0: {
             let Some(v0) = self.r__loop1_3()? else { break 'alt0; };
             let _span = self.s.span_from(_mark);
@@ -180,7 +180,7 @@ impl Parser {
     fn r_args(&mut self) -> PResult<Vec<ExprRef>> {
         let _mark = self.s.mark();
 
-        // a=_gather_5
+        // a=','.expr+
         'alt0: {
             let Some(v0) = self.r__gather_5()? else { break 'alt0; };
             let _span = self.s.span_from(_mark);
@@ -216,7 +216,7 @@ impl Parser {
     fn r_bindings(&mut self) -> PResult<Vec<BindingRef>> {
         let _mark = self.s.mark();
 
-        // a=_gather_7
+        // a=','.binding+
         'alt0: {
             let Some(v0) = self.r__gather_7()? else { break 'alt0; };
             let _span = self.s.span_from(_mark);
@@ -369,7 +369,7 @@ impl Parser {
     fn r__gather_5(&mut self) -> PResult<Vec<ExprRef>> {
         let _mark = self.s.mark();
 
-        // expr _loop0_4
+        // expr (',' expr)*
         'alt0: {
             let Some(v0) = self.r_expr()? else { break 'alt0; };
             let Some(v1) = self.r__loop0_4()? else { break 'alt0; };
@@ -403,7 +403,7 @@ impl Parser {
     fn r__gather_7(&mut self) -> PResult<Vec<BindingRef>> {
         let _mark = self.s.mark();
 
-        // binding _loop0_6
+        // binding (',' binding)*
         'alt0: {
             let Some(v0) = self.r_binding()? else { break 'alt0; };
             let Some(v1) = self.r__loop0_6()? else { break 'alt0; };

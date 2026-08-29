@@ -137,7 +137,7 @@ impl Parser {
         }
         self.s.reset(_mark);
 
-        // '{' a=_gather_2 &&'}'
+        // '{' a=','.member+ &&'}'
         'alt1: {
             let Some(v0) = self.s.expect_literal("{") else { break 'alt1; };
             let Some(v1) = self.r__gather_2()? else { break 'alt1; };
@@ -180,7 +180,7 @@ impl Parser {
         }
         self.s.reset(_mark);
 
-        // '[' a=_gather_4 &&']'
+        // '[' a=','.value+ &&']'
         'alt1: {
             let Some(v0) = self.s.expect_literal("[") else { break 'alt1; };
             let Some(v1) = self.r__gather_4()? else { break 'alt1; };
@@ -217,7 +217,7 @@ impl Parser {
     fn r__gather_2(&mut self) -> PResult<Vec<MemberRef>> {
         let _mark = self.s.mark();
 
-        // member _loop0_1
+        // member (',' member)*
         'alt0: {
             let Some(v0) = self.r_member()? else { break 'alt0; };
             let Some(v1) = self.r__loop0_1()? else { break 'alt0; };
@@ -251,7 +251,7 @@ impl Parser {
     fn r__gather_4(&mut self) -> PResult<Vec<ValueRef>> {
         let _mark = self.s.mark();
 
-        // value _loop0_3
+        // value (',' value)*
         'alt0: {
             let Some(v0) = self.r_value()? else { break 'alt0; };
             let Some(v1) = self.r__loop0_3()? else { break 'alt0; };

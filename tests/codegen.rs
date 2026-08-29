@@ -409,6 +409,44 @@ fn an_empty_list_literal_satisfies_a_list_field() {
     assert!(args.is_empty());
 }
 
+// ---- generated code is readable ----------------------------------------------
+
+#[test]
+fn an_alternative_is_commented_with_the_notation_it_came_from() {
+    // The comment exists so a reader can line generated code up against the grammar.
+    // Naming a synthetic rule defeats that: `factor _loop0_4` sends them looking for a
+    // rule the grammar never mentions.
+    let out = pegen::generate_rust(include_str!("../grammar/expr.peg"), &Options::default())
+        .unwrap();
+
+    for expected in [
+        "// term (add_op term)*",   // `e*` over a group
+        "// factor (mul_op factor)*",
+        "// atom ['**' factor]",    // an optional group keeps its brackets
+        "// ','.expression+",       // a gather, reassembled from its two rules
+    ] {
+        assert!(out.contains(expected), "missing comment `{expected}`");
+    }
+
+    // No synthetic rule name appears in one. Alternative comments are the indented
+    // ones; the file's own prose sits at column zero and may name them freely.
+    let comments = out
+        .lines()
+        .filter(|l| l.starts_with("    ") && l.trim_start().starts_with("// "));
+    for line in comments {
+        for synthetic in ["_loop0_", "_loop1_", "_gather_", "_tmp_"] {
+            assert!(!line.contains(synthetic), "synthetic rule leaked into: {line}");
+        }
+    }
+}
+
+#[test]
+fn a_forced_item_comment_matches_the_grammar_line() {
+    let out = pegen::generate_rust(include_str!("../grammar/json.peg"), &Options::default())
+        .unwrap();
+    assert!(out.contains("// '{' a=','.member+ &&'}'"), "{out}");
+}
+
 // ---- the checked-in output stays current ------------------------------------
 
 #[test]

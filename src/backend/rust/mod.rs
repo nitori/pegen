@@ -848,6 +848,12 @@ const SKIP_PATTERNS: &[rt::Dfa] = &[{skip_patterns}];
 
     /// A short rendering of an alternative, emitted as a comment above its code — the
     /// same courtesy `parser.c` extends, and what makes generated output navigable.
+    ///
+    /// Synthetic rules are expanded back into the notation they came from, so the
+    /// comment says `factor (mul_op factor)*` and not `factor _loop0_4`. A reader
+    /// comparing generated code against the grammar should not have to chase a
+    /// `_loop0_N` to find out what it was. This terminates because the desugarer numbers
+    /// synthetic rules bottom-up: one can only refer to lower-numbered ones.
     fn describe(&self, alt: &Alt) -> String {
         let parts: Vec<String> = alt.items.iter().map(|i| self.describe_item(i)).collect();
         parts.join(" ")
@@ -863,17 +869,63 @@ const SKIP_PATTERNS: &[rt::Dfa] = &[{skip_patterns}];
 
     fn describe_kind(&self, kind: &ItemKind) -> String {
         match kind {
-            ItemKind::Rule(id) => self.ir.rule(*id).name.clone(),
+            ItemKind::Rule(id) => self.describe_rule(self.ir.rule(*id)),
             ItemKind::Token(t) => t.clone(),
             ItemKind::Keyword(k) => format!("'{k}'"),
             ItemKind::SoftKeyword(k) => format!("\"{k}\""),
-            ItemKind::Optional(i) => format!("{}?", self.describe_kind(i)),
+            // `[ … ]` and `x?` are the same thing after desugaring, so the bracket form
+            // is used where it survived as a group and `?` where it did not.
+            ItemKind::Optional(i) => match i.as_ref() {
+                ItemKind::Rule(id) if self.ir.rule(*id).kind == RuleKind::Tmp => {
+                    format!("[{}]", self.describe_alts(self.ir.rule(*id)))
+                }
+                other => format!("{}?", self.describe_kind(other)),
+            },
             ItemKind::Lookahead { positive, inner } => {
                 format!("{}{}", if *positive { '&' } else { '!' }, self.describe_kind(inner))
             }
             ItemKind::Forced(i) => format!("&&{}", self.describe_kind(i)),
             ItemKind::Cut => "~".into(),
         }
+    }
+
+    /// A reference to a rule: its name if the grammar wrote it, otherwise the construct
+    /// the desugarer replaced.
+    fn describe_rule(&self, rule: &Rule) -> String {
+        match rule.kind {
+            RuleKind::Declared => rule.name.clone(),
+            RuleKind::Loop0 => format!("{}*", self.describe_element(rule)),
+            RuleKind::Loop1 => format!("{}+", self.describe_element(rule)),
+            RuleKind::Gather => self.describe_gather(rule),
+            RuleKind::Tmp => format!("({})", self.describe_alts(rule)),
+        }
+    }
+
+    /// What a loop repeats. One item is the whole element; more than one only happens
+    /// for a gather's inner loop, which `describe_gather` unpacks instead.
+    fn describe_element(&self, rule: &Rule) -> String {
+        match rule.alts[0].items.as_slice() {
+            [one] => self.describe_kind(&one.kind),
+            _ => format!("({})", self.describe(&rule.alts[0])),
+        }
+    }
+
+    /// `s.e+`, reassembled from `_gather_N: e _loop0_M` and `_loop0_M: s e`.
+    fn describe_gather(&self, rule: &Rule) -> String {
+        let [node, rest] = rule.alts[0].items.as_slice() else {
+            return rule.name.clone();
+        };
+        let ItemKind::Rule(loop_id) = rest.kind else {
+            return rule.name.clone();
+        };
+        let [sep, _] = self.ir.rule(loop_id).alts[0].items.as_slice() else {
+            return rule.name.clone();
+        };
+        format!("{}.{}+", self.describe_kind(&sep.kind), self.describe_kind(&node.kind))
+    }
+
+    fn describe_alts(&self, rule: &Rule) -> String {
+        rule.alts.iter().map(|a| self.describe(a)).collect::<Vec<_>>().join(" | ")
     }
 }
 
