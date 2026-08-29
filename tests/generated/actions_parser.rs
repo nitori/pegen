@@ -144,7 +144,6 @@ impl Parser {
             return Ok(Some(v0));
         }
         self.s.reset(_mark);
-        if _cut { return Ok(None); }
 
         Ok(None)
     }

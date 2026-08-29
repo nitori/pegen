@@ -546,11 +546,7 @@ const SKIP_PATTERNS: &[rt::Dfa] = &[{skip_patterns}];
         // `~` commits to an alternative: if the rest of it fails, the *rule* fails
         // rather than falling through to the next alternative. One flag serves them all,
         // because a cut alternative returns before the next one is reached.
-        let cuts = rule
-            .alts
-            .iter()
-            .any(|a| a.items.iter().any(|i| matches!(i.kind, ItemKind::Cut)));
-        if cuts {
+        if rule.alts.iter().any(alt_has_cut) {
             self.out.push_str("        let mut _cut = false;\n");
         }
 
@@ -573,7 +569,10 @@ const SKIP_PATTERNS: &[rt::Dfa] = &[{skip_patterns}];
             };
             self.out.push_str(&result);
             let _ = write!(self.out, "        }}\n        self.s.reset(_mark);\n");
-            if cuts {
+            // Only after an alternative that could have set the flag. Anywhere else it
+            // is provably false: a cut alternative returns at its own guard, so control
+            // never carries a set flag into the next one.
+            if alt_has_cut(alt) {
                 self.out.push_str("        if _cut { return Ok(None); }\n");
             }
         }
@@ -963,6 +962,11 @@ const SKIP_PATTERNS: &[rt::Dfa] = &[{skip_patterns}];
     fn describe_alts(&self, rule: &Rule) -> String {
         rule.alts.iter().map(|a| self.describe_items(a)).collect::<Vec<_>>().join(" | ")
     }
+}
+
+/// Whether an alternative contains a `~`, and so can commit part-way through.
+fn alt_has_cut(alt: &Alt) -> bool {
+    alt.items.iter().any(|i| matches!(i.kind, ItemKind::Cut))
 }
 
 struct Bound {

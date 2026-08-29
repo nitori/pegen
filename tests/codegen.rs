@@ -432,7 +432,11 @@ fn the_cut_flag_is_emitted_only_where_the_grammar_asks_for_one() {
     let with = pegen::generate_rust("start: 'a' ~ 'b' | 'c'\n", &Options::default()).unwrap();
     assert!(with.contains("let mut _cut = false;"), "{with}");
     assert!(with.contains("_cut = true;"), "{with}");
-    assert!(with.contains("if _cut { return Ok(None); }"), "{with}");
+
+    // One guard, after the one alternative that can set the flag. After any other it
+    // would be dead: a cut alternative returns at its own guard, so control never
+    // reaches the next one with the flag set.
+    assert_eq!(with.matches("if _cut").count(), 1, "{with}");
 
     // A rule without `~` gets no flag, so no `unused_mut` in the generated file.
     let without = pegen::generate_rust("start: 'a' 'b' | 'c'\n", &Options::default()).unwrap();
