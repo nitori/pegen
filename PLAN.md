@@ -1,11 +1,13 @@
 # pegen — a language-agnostic PEG parser generator
 
-**Status:** milestones 1, 2, 3 and 5 complete — grammar-file front end, desugarer, flat
-IR, a concrete Rust backend whose generated parsers are compiled and run by the test
-suite, direct left recursion via seed-and-grow with an opt-in memo cache, and a
-declarative tokeniser driven by the grammar's own `tokens { … }` block, with token
-patterns compiled to DFA tables. 90 tests, and generated parsers have no dependencies.
-Milestone 4 (action DSL + AST declarations) is next.
+**Status:** milestones 1–5 complete — grammar-file front end, desugarer, flat IR, a
+concrete Rust backend whose generated parsers are compiled and run by the test suite,
+direct left recursion via seed-and-grow with an opt-in memo cache, a declarative
+tokeniser driven by the grammar's own `tokens { … }` block with token patterns compiled
+to DFA tables, and an `ast { … }` block whose declarations every action is checked
+against and whose types the backend emits — typed nodes in an arena, reached by `Copy`
+handles, with spans attached automatically. 140 tests, and generated parsers have no
+dependencies. Milestone 6 (a second backend, and extracting the trait) is next.
 
 **Goal.** A generator written in Rust that reads one grammar file and emits a working
 parser — tokenizer, parser, and AST types — for any of several target languages.
@@ -257,6 +259,50 @@ Provided natively:
   pure noise. The generator attaches spans automatically from the alternative's first and
   last consumed token. Never written by hand.
 
+### As built at milestone 4
+
+The DSL above, parsed by `meta::action` and checked by `ast::check`. Four decisions the
+sketch did not settle:
+
+**Checking is opt-in, on the presence of an `ast { … }` block.** A grammar with no block
+declares nothing, so its actions stay opaque text and are never even parsed as the DSL.
+That is what lets `python.gram` — 257 actions of C — keep compiling, and it means the
+DSL can grow without breaking grammars that never asked for it.
+
+**How much is checked: structure and node types, not scalars.** The checker verifies
+arity, field names, cardinality, unknown nodes, and that a field declared `expr` receives
+an `expr`. It does *not* distinguish `identifier` from `string` from `constant` — those
+are four opaque built-in names (`string`, `int`, `float`, `bool`) that the backend maps
+to its own vocabulary. This answers §11's "typed or untyped" question in the middle:
+the win is real and the DSL never has to model a target's type system to get it.
+
+**`Unknown` keeps a partly-annotated grammar checkable.** A rule with no `[type]`
+annotation has an unknown type, which is assignable in both directions. Its own action is
+still checked internally — an unknown binding or a misspelt node is still an error — but
+its result is not compared against anything. Without this, adding an `ast` block would
+mean annotating every rule in the same commit.
+
+**The implicit pass-through needed a stated rule.** `{ a }` is never written, but "the
+alternative has one named item" is not quite it: `start: expression ENDMARKER` has two
+items and one obvious answer. The rule is that bindings are the candidates if any exist,
+otherwise rule references — tokens and literals are not values anyone wants. Exactly one
+candidate passes through; zero or several is an error, unless the rule is unannotated.
+
+Two more the emitter forced. **Constructor arguments are bound to temporaries before the
+allocation** — `{ let _f0 = …; self.ast.alloc_expr(…) }` — because an argument that reads
+the arena, or allocates in it, cannot be evaluated inside the call that borrows it
+mutably. And **a binding named once is moved, named twice is cloned**: a handle is `Copy`
+so it costs nothing either way, but a `String` or a list is where it would.
+
+Not yet built, and deliberately: the DSL knows `flatten` and no other function, so an
+unknown name in call position is an error rather than a call into the target. Externs
+below are what turns that into a feature.
+
+Also deliberate: **a rule in an AST-declaring grammar must carry a `[type]`**. Checking
+tolerates its absence, since an unannotated rule simply is not compared against anything;
+codegen cannot, because the function needs a return type. The line falls where every
+other unsupported construct's does — at codegen, never at parse.
+
 ### Externs — the escape hatch
 
 The ~15% that is irreducibly host-specific gets a *declared, typed* extern:
@@ -310,10 +356,19 @@ contiguous. §8's memory axis has three columns — ownership/`Box`, GC, manual/
 an index is the only representation that works in all of them. A C backend needs the
 arena regardless; choosing it now means one representation instead of two.
 
-**Not implemented yet, deliberately.** M4 replaces the generic `Node` with typed AST
-nodes anyway, so building the arena now means building it twice. The decision is recorded
-here so the declarations below are designed against handles from the start rather than
-retrofitted. At current grammar sizes the O(n²) is invisible.
+**Built at M4.** Each declared type gets a `Vec` in a generated `Ast` struct, a
+`Copy` handle (`ExprRef(u32)`) and an `Index` impl, so `ast[r]` reads a node and a
+subtree is passed by index. A parse returns `Parsed { ast, root }`, because a handle
+without its arena means nothing.
+
+Two refinements the sketch did not anticipate. A declared type whose variants are *all*
+field-less — `operator = Add | Sub` — is a plain `Copy` enum rather than an arena entry,
+since a handle to nothing costs an indirection and buys none. And lists are `Vec<Ref>`
+inline in the node rather than arena slices: the memo still clones one on a hit, but a
+vector of handles is flat and shallow, which is the part that mattered.
+
+A grammar that declares no AST keeps the generic `Node`, and keeps the O(n²) memo with
+it. That is the honest cost of not saying what you are building.
 
 ### Declaring the types
 
@@ -679,7 +734,7 @@ semantics (parsed at M1, implemented later).
 | 1 | ✅ Grammar-file parser (full PEP 617 surface) + desugarer + flat IR | the front end |
 | 2 | ✅ Rust backend — **concrete, no trait** — generic `Node` tree, actions ignored | end-to-end codegen |
 | 3 | ✅ Declarative tokeniser (Axis A) + Rust runtime | tokens are data |
-| 4 | Action DSL + AST declarations + checking | the core bet |
+| 4 | ✅ Action DSL + AST declarations + checking + typed emission | the core bet |
 | 5 | ✅ Left recursion (direct) + selective memo | series parity |
 | 6 | Second backend + **extract the trait** + differential harness | language-agnosticism |
 | 7 | Layout / brackets / mode-stack (Axis B) | Python-class languages |
@@ -702,9 +757,11 @@ against.
 - ~~**Backend interface**~~ — *decided, see §8:* fixed in-tree backends behind a thin
   trait; no templates, no plugins. Remaining sub-question: **which languages ship first**,
   which matters only for sequencing (see §8, "maximum contrast").
-- **Typed or untyped action DSL?** Typing catches action↔AST mismatches at generation
-  time (a big win, see §5) but requires the DSL to know target type systems well enough
-  to be honest about `identifier` vs `string` vs `constant`.
+- ~~**Typed or untyped action DSL?**~~ — *decided at 4a, see §4:* typed over structure
+  and node types, untyped below that. Scalars are four opaque built-in names the backend
+  maps, so the DSL never has to model a target's type system. Remaining sub-question:
+  whether a backend ever needs `identifier` and `string` to differ, which only a second
+  backend can answer.
 - **Do externs get a portable default?** For a handful (`flatten`, projection) the answer
   is clearly yes — they should be builtins. Where exactly is the line?
 - ~~**What regex syntax is portable?**~~ — *decided, see §3:* the subset is whatever
