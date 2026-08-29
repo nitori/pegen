@@ -629,11 +629,13 @@ output diffable against `parser.c` when debugging.
 - **Left-recursive rules emit two functions** — `X_rule` (the seed-and-grow loop from
   Part 5) and `X_raw` (the undecorated body). The blog's decorator, made concrete. Only
   10 of 277 rules need it.
-- **The memo cache is keyed by a rule-id enum**, not a function pointer. The generator
-  therefore assigns every rule (synthetic included) a stable numeric id.
+- ~~**The memo cache is keyed by a rule-id enum**~~ — *superseded at M4:* once each rule
+  returns its own type, one shared cache cannot hold them. Each memoised rule has its own
+  map, reached by a `fn` pointer passed to the decorator, so the id is no longer a key.
 - **Cut (`~`) is a local flag.** Set `cut = true` when the marker is passed; after an
   alternative fails, if `cut` is set, stop trying further alternatives and fail the rule.
-  Far simpler than its reputation.
+  Far simpler than its reputation — *built, and it was: one flag per rule that needs one,
+  set where the `~` sits, checked after each alternative resets.*
 
 ### 9.4 Decisions
 

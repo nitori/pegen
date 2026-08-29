@@ -37,8 +37,10 @@ group_items[item*]: a=item_run+ { flatten(a) }
 
 item_run[item*]: a=item+ { a }
 
+# `~` commits: once `call` is seen this alternative is the only one that can explain the
+# input, so a malformed call is an error rather than a bare name called `call`.
 expr[expr]:
-    | 'call' n=NAME '(' a=[args] ')' { Call(name: n.text, args: a ?? []) }
+    | 'call' ~ n=NAME '(' a=[args] ')' { Call(name: n.text, args: a ?? []) }
     | atom
 
 # `::` prepends one value to a list; `++` joins two.

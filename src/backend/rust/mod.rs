@@ -543,6 +543,17 @@ const SKIP_PATTERNS: &[rt::Dfa] = &[{skip_patterns}];
     fn alts_body(&mut self, rule: &Rule) -> Result<()> {
         self.out.push_str("        let _mark = self.s.mark();\n");
 
+        // `~` commits to an alternative: if the rest of it fails, the *rule* fails
+        // rather than falling through to the next alternative. One flag serves them all,
+        // because a cut alternative returns before the next one is reached.
+        let cuts = rule
+            .alts
+            .iter()
+            .any(|a| a.items.iter().any(|i| matches!(i.kind, ItemKind::Cut)));
+        if cuts {
+            self.out.push_str("        let mut _cut = false;\n");
+        }
+
         for (i, alt) in rule.alts.iter().enumerate() {
             let _ = write!(self.out, "\n        // {}\n", self.describe(rule, alt));
             let _ = write!(self.out, "        'alt{i}: {{\n");
@@ -562,6 +573,9 @@ const SKIP_PATTERNS: &[rt::Dfa] = &[{skip_patterns}];
             };
             self.out.push_str(&result);
             let _ = write!(self.out, "        }}\n        self.s.reset(_mark);\n");
+            if cuts {
+                self.out.push_str("        if _cut { return Ok(None); }\n");
+            }
         }
 
         self.out.push_str("\n        Ok(None)\n");
@@ -708,12 +722,10 @@ const SKIP_PATTERNS: &[rt::Dfa] = &[{skip_patterns}];
         for (i, item) in alt.items.iter().enumerate() {
             let var = format!("v{i}");
             match &item.kind {
+                // Matches nothing and binds nothing; it only records that everything
+                // after it in this alternative is now committed.
                 ItemKind::Cut => {
-                    return Err(Diagnostic::new(
-                        item.span,
-                        "the cut operator `~` is not implemented by the Rust backend yet",
-                    )
-                    .note("parsed since milestone 1; codegen lands in a later milestone"));
+                    let _ = writeln!(self.out, "{pad}_cut = true;");
                 }
                 // `&&e` fails through the hard-error channel instead of backtracking,
                 // keeping the position where the grammar stopped agreeing.

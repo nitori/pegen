@@ -121,18 +121,21 @@ impl Parser {
 
     fn r_expr(&mut self) -> PResult<ExprRef> {
         let _mark = self.s.mark();
+        let mut _cut = false;
 
-        // 'call' n=NAME '(' a=[args] ')'
+        // 'call' ~ n=NAME '(' a=[args] ')'
         'alt0: {
             let Some(v0) = self.s.expect_literal("call") else { break 'alt0; };
-            let Some(v1) = self.s.expect_kind(0 /* NAME */) else { break 'alt0; };
-            let Some(v2) = self.s.expect_literal("(") else { break 'alt0; };
-            let v3 = self.r_args()?;
-            let Some(v4) = self.s.expect_literal(")") else { break 'alt0; };
+            _cut = true;
+            let Some(v2) = self.s.expect_kind(0 /* NAME */) else { break 'alt0; };
+            let Some(v3) = self.s.expect_literal("(") else { break 'alt0; };
+            let v4 = self.r_args()?;
+            let Some(v5) = self.s.expect_literal(")") else { break 'alt0; };
             let _span = self.s.span_from(_mark);
-            return Ok(Some({ let _f0 = v1.text.clone(); let _f1 = match v3 { Some(_x) => _x, None => vec![] }; self.ast.alloc_expr(Expr { kind: ExprKind::Call { name: _f0, args: _f1 }, span: _span }) }));
+            return Ok(Some({ let _f0 = v2.text.clone(); let _f1 = match v4 { Some(_x) => _x, None => vec![] }; self.ast.alloc_expr(Expr { kind: ExprKind::Call { name: _f0, args: _f1 }, span: _span }) }));
         }
         self.s.reset(_mark);
+        if _cut { return Ok(None); }
 
         // atom
         'alt1: {
@@ -141,6 +144,7 @@ impl Parser {
             return Ok(Some(v0));
         }
         self.s.reset(_mark);
+        if _cut { return Ok(None); }
 
         Ok(None)
     }

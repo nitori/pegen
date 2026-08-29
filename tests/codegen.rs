@@ -409,6 +409,36 @@ fn an_empty_list_literal_satisfies_a_list_field() {
     assert!(args.is_empty());
 }
 
+// ---- the cut operator --------------------------------------------------------
+
+#[test]
+fn a_cut_commits_to_its_alternative() {
+    // `expr: 'call' ~ NAME '(' [args] ')' | atom`. Once `call` matched, the cut says
+    // this alternative is the only reading; a malformed call must not quietly fall
+    // through to `atom` and come back as a variable named `call`.
+    assert!(actions::Parser::parse("let x = call f()").is_ok());
+    assert!(
+        actions::Parser::parse("let x = call").is_err(),
+        "the cut should have stopped `atom` from matching `call` as a name"
+    );
+
+    // Without the cut the same input parses, which is what makes the test meaningful.
+    let uncut = include_str!("fixtures/actions.peg").replace("'call' ~ n=NAME", "'call' n=NAME");
+    assert!(pegen::generate_rust(&uncut, &Options::default()).is_ok());
+}
+
+#[test]
+fn the_cut_flag_is_emitted_only_where_the_grammar_asks_for_one() {
+    let with = pegen::generate_rust("start: 'a' ~ 'b' | 'c'\n", &Options::default()).unwrap();
+    assert!(with.contains("let mut _cut = false;"), "{with}");
+    assert!(with.contains("_cut = true;"), "{with}");
+    assert!(with.contains("if _cut { return Ok(None); }"), "{with}");
+
+    // A rule without `~` gets no flag, so no `unused_mut` in the generated file.
+    let without = pegen::generate_rust("start: 'a' 'b' | 'c'\n", &Options::default()).unwrap();
+    assert!(!without.contains("_cut"), "{without}");
+}
+
 // ---- generated code is readable ----------------------------------------------
 
 #[test]
@@ -537,7 +567,6 @@ fn a_non_left_recursive_grammar_is_not_flagged() {
 fn unsupported_constructs_fail_at_codegen_not_at_parse() {
     // Milestone 1 parses the full surface; the backend is what draws the line.
     for (src, expected) in [
-        ("start: 'a' ~ 'b'\n", "cut operator"),
         ("start: INDENT 'a'\n", "unknown token type"),
         // Ungated, this would run in the normal pass and reject valid input.
         ("start: NAME | bad\nbad (error): NUMBER\n", "error-recovery rule"),
