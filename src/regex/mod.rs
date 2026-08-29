@@ -36,6 +36,7 @@
 
 pub mod compile;
 pub mod parse;
+pub mod render;
 
 use crate::diag::{Diagnostic, Result, Span};
 
@@ -50,6 +51,15 @@ pub const KNOWN_FLAGS: &str = "isx";
 pub fn validate(pattern: &str, flags: &str, span: Span) -> Result<()> {
     parse::parse(pattern, parse::Flags::parse(flags), span)?;
     Ok(())
+}
+
+/// Parse and re-render one pattern, for a target that has a regex engine.
+///
+/// The result is flag-free and uses only constructs every engine agrees on, so a
+/// shorthand class never reaches the target and cannot mean something different there.
+pub fn source(pattern: &str, flags: &str, span: Span) -> Result<String> {
+    let hir = parse::parse(pattern, parse::Flags::parse(flags), span)?;
+    Ok(render::render(&hir))
 }
 
 /// Parse and compile one pattern, for a target with no regex engine of its own.

@@ -187,3 +187,130 @@ fn shorthand_classes_are_unicode() {
     assert_eq!(m(r"\d+", "٣٤"), Some(4), "Arabic-Indic digits are `\\d`");
     assert_eq!(m(r"\s+", "\u{2003}x"), Some(3), "an em space is `\\s`");
 }
+
+// ---- rendering back to source ------------------------------------------------
+//
+// A target with its own regex engine gets pattern *text*, not a DFA (`PLAN.md` §3).
+// Handing over the author's pattern unchanged would be a silent miscompile, since `\w`
+// is Unicode here and in Python but ASCII in JavaScript, and `\p{…}` is not syntax
+// Python accepts at all. So the text is re-rendered from the parsed form, where every
+// class is already explicit. These tests are what hold that claim up.
+
+fn rendered(pattern: &str, flags: &str) -> String {
+    regex::source(pattern, flags, span()).expect("should render")
+}
+
+/// Byte lengths Python's `re` matches for the rendered pattern, or `None` if there is
+/// no python3 to ask — the suite still has to run without one.
+///
+/// Everything crosses the process boundary hex-encoded, so no quoting or escaping
+/// convention has to agree between the two languages.
+fn python_lengths(pattern: &str, flags: &str, inputs: &[&str]) -> Option<Vec<Option<usize>>> {
+    const SCRIPT: &str = "\
+import sys, re
+a = [bytes.fromhex(x).decode() for x in sys.argv[1:]]
+p = re.compile(a[0])
+for s in a[1:]:
+    m = p.match(s)
+    print(len(m.group(0).encode()) if m else '-')
+";
+    let hex = |s: &str| s.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+    let args = std::iter::once(hex(&rendered(pattern, flags))).chain(inputs.iter().map(|s| hex(s)));
+
+    let out = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(SCRIPT)
+        .args(args)
+        .output()
+        .ok()?;
+    assert!(
+        out.status.success(),
+        "python rejected the rendered pattern for `{pattern}`:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).expect("utf-8");
+    Some(text.lines().map(|l| l.trim().parse().ok()).collect())
+}
+
+#[test]
+fn the_rendered_pattern_matches_exactly_what_the_dfa_matches() {
+    // The whole portability claim in one assertion: the same grammar, compiled two ways
+    // for two targets, agrees character for character.
+    let cases: &[(&str, &str, &[&str])] = &[
+        (
+            r#""(?:[^"\\\x00-\x1f]|\\.)*""#,
+            "",
+            &[r#""hi""#, r#""a\"b""#, "\"a\nb\"", "\"unterminated", r#""héllo ☃""#],
+        ),
+        (
+            r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?",
+            "",
+            &["-1.5", "0", "007", "2e10", "-3.5e-2", "1E+3", "x"],
+        ),
+        (r"[A-Za-z_][A-Za-z0-9_]*", "", &["abc9", "_x", "9a", ""]),
+        // Shorthand classes: the case the expansion exists for.
+        (r"\w+", "", &["café", "日本語", "!!", "a_1"]),
+        (r"\d+", "", &["123", "٤٢", "x"]),
+        (r"\s+", "", &[" \t\n", "\u{a0}", "x"]),
+        // Ordered alternation must stay ordered, not become longest-match.
+        (r"(a|ab)+", "", &["abab", "aab"]),
+        (r"hello", "i", &["HeLLo", "HELLO", "hell"]),
+        (r".", "", &["x", "\n", "é"]),
+        (r"a{2,4}", "", &["a", "aaa", "aaaaa"]),
+    ];
+
+    for (pattern, flags, inputs) in cases {
+        let dfa = regex::build(pattern, flags, span()).expect("should compile");
+        let ours: Vec<Option<usize>> = inputs.iter().map(|s| dfa.find(s)).collect();
+        let Some(theirs) = python_lengths(pattern, flags, inputs) else {
+            eprintln!("skipped: no python3");
+            return;
+        };
+        assert_eq!(ours, theirs, "`{pattern}` disagrees with Python on {inputs:?}");
+    }
+}
+
+#[test]
+fn rendering_resolves_what_python_could_not_have_parsed() {
+    // `\p{Greek}` is in our subset because `regex-syntax` understands it. Python's `re`
+    // does not, so passing the pattern through verbatim would not even compile there.
+    // Expanded to ranges, it does — and matches the same text.
+    let rendered = rendered(r"\p{Greek}+", "");
+    assert!(!rendered.contains(r"\p"), "the class should be gone: {rendered}");
+
+    let Some(theirs) = python_lengths(r"\p{Greek}+", "", &["αβγ", "abc"]) else {
+        eprintln!("skipped: no python3");
+        return;
+    };
+    assert_eq!(theirs, vec![Some(6), None]);
+}
+
+#[test]
+fn rendering_folds_the_flags_away() {
+    // `i`, `s` and `x` are resolved into the pattern itself, so the target engine never
+    // has to support them — one less thing that can differ per language.
+    assert_eq!(rendered("hello", "i"), "[Hh][Ee][Ll][Ll][Oo]");
+    assert_eq!(rendered("a b", "x"), "ab");
+    assert_eq!(rendered(".", ""), r"[^\x0a]");
+
+    // `s` widens `.` to everything, whose complement is empty — and `[^]` is a syntax
+    // error in Python, so the positive form has to be used instead.
+    let dot_all = rendered(".", "s");
+    assert_ne!(dot_all, "[^]");
+    let Some(theirs) = python_lengths(".", "s", &["\n", "x"]) else {
+        eprintln!("skipped: no python3");
+        return;
+    };
+    assert_eq!(theirs, vec![Some(1), Some(1)], "`.` with `s` should match a newline");
+}
+
+#[test]
+fn rendering_keeps_the_pattern_readable_where_it_can() {
+    // A class that excludes a few characters is rendered negated rather than as every
+    // code point it does contain.
+    assert_eq!(rendered(r#"[^"\\]"#, ""), r#"[^\"\\]"#);
+    // Groups are non-capturing, and not doubled up.
+    assert_eq!(rendered("(abc)+", ""), "(?:abc)+");
+    // An empty alternation branch has to stay visible.
+    assert_eq!(rendered("a|b|", ""), "a|b|(?:)");
+}
