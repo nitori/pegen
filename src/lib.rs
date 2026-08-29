@@ -13,10 +13,19 @@
 //!                                                  ast::check                       │
 //!                                             (only with an `ast` block)            │
 //!                                                                                   │
-//!                                                              backend::rust ◄───────┘
+//!                                                              backend::emit ◄───────┘
 //!                                                                    │
-//!                                                       generated parser + runtime
+//!                                              one walk, every decision made here
+//!                                                                    │
+//!                                              ┌─────────────────────┴──────────────┐
+//!                                     backend::rust                        backend::python
+//!                                    (surface syntax only)                (surface syntax only)
+//!                                              │                                    │
+//!                                      generated parser + runtime           generated parser + runtime
 //! ```
+//!
+//! The line between the driver and a backend is the subject of `PLAN.md` §8, and
+//! [`backend::target`] states it: the driver decides, a backend spells.
 
 pub mod ast;
 pub mod backend;

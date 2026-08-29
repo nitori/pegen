@@ -23,7 +23,8 @@ covers tracing composed over `memo_left_rec`.
 `actions_parser.rs` comes from `tests/fixtures/actions.peg` rather than from `grammar/`.
 It is not a language anyone would use; it exists because no real grammar here writes
 `++`, `::`, `??`, `flatten` or a projection, and those emitter paths need to be compiled
-and run by something.
+and run by something. `tests/differential.rs` also diffs it against the Python backend,
+so those paths are checked for agreement and not only for compiling.
 
 `expr.peg` declares no `ast { … }` block, so its parser is the one that still builds a
 generic `Node` tree — which keeps that path compiled too.

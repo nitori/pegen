@@ -1,8 +1,7 @@
 //! The Rust backend.
 //!
-//! Deliberately **concrete**: no trait, no abstraction layer. Per `PLAN.md` §8, the trait
-//! is extracted at milestone 6 when a second backend exists and the real axes of
-//! variation are visible. Guessing that interface from one target would be guessing.
+//! The oracle (`PLAN.md` §8): the generator is written in Rust, so this is the target
+//! that is easiest to debug in-process, and every other backend is diffed against it.
 //!
 //! Two modes, chosen by the grammar rather than by a flag. A grammar with an
 //! `ast { … }` block gets typed nodes in a generated arena, built by its actions; one
@@ -20,43 +19,28 @@
 //!     self.reset(mark)
 //! Ok(None)
 //! ```
+//!
+//! What is *here* rather than in [`crate::backend::emit`] is only the spelling of that
+//! skeleton. Two renderings are worth naming because they are where Rust differs most
+//! from a dynamic target: failure travels in an `Option` inside a `PResult`, so a rule
+//! call needs `?` for the hard-error channel and `let Some(v) = … else` for the soft
+//! one; and there is no decorator syntax, so a memoised rule is a one-line wrapper
+//! function around a `_body` where Python writes `@memo`.
 
 pub mod action;
 pub mod types;
 
-use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use crate::ast::Ty;
-use crate::backend::Bound;
-use crate::backend::notation::Notation;
-use crate::backend::schema::alt_has_cut;
-use crate::backend::tokens::{self, ENDMARKER, Tokens};
-use crate::diag::{Diagnostic, Result};
-use crate::ir::{Alt, Ir, ItemKind, Rule, RuleKind};
+use crate::backend::target::{
+    Backend, Children, Declarations, LoopCtx, Matcher, Naming, RuleCtx, Step, memo_field,
+};
+use crate::backend::tokens::Tokens;
+use crate::backend::types::Types;
+use crate::diag::{Result, Span};
+use crate::ir::{Ir, Rule};
 use crate::regex::{self, Dfa};
-use action::{Binding, Compiler};
-use types::Types;
-
-/// Render one automaton as a `const` table.
-fn dfa_const(i: usize, dfa: &Dfa) -> String {
-    let mut out = format!("const DFA_{i}: &[rt::DfaState] = &[\n");
-    for st in &dfa.states {
-        let t = st
-            .transitions
-            .iter()
-            .map(|(lo, hi, to)| format!("({lo}, {hi}, {to})"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let _ = writeln!(
-            out,
-            "    rt::DfaState {{ transitions: &[{t}], accepting: {} }},",
-            st.accepting
-        );
-    }
-    out.push_str("];\n");
-    out
-}
+use types::quote;
 
 pub struct Options {
     /// Module path where the runtime lives, as written in the generated `use`.
@@ -79,142 +63,59 @@ impl Default for Options {
 }
 
 pub fn generate(ir: &Ir, opts: &Options) -> Result<String> {
-    let types = match &ir.schema {
-        Some(schema) => Some(Types::new(ir, schema)?),
-        None => None,
-    };
-    Gen {
-        ir,
+    let b = Rust {
         opts,
-        tokens: Tokens::build(ir, regex::build)?,
-        types,
-        out: String::new(),
-    }
-    .run()
+        typed: ir.schema.is_some(),
+    };
+    crate::backend::emit::generate(ir, &b, opts.trace)
 }
 
-struct Gen<'a> {
-    ir: &'a Ir,
-    opts: &'a Options,
-    tokens: Tokens<Dfa>,
-    /// Present exactly when the grammar declared an AST, which is what selects typed
-    /// emission over the generic `Node` tree.
-    types: Option<Types<'a>>,
-    out: String,
+pub struct Rust<'o> {
+    pub opts: &'o Options,
+    /// Whether the grammar declared an AST. Several renderings turn on it — a matcher
+    /// yields a `Token` where nodes are typed and a `Node` where they are not.
+    pub typed: bool,
 }
 
-/// How to call a matcher, and whether the call can fail hard.
-struct Matcher {
-    /// Rust expression evaluating to `Option<Node>` (or `PResult` when `fallible`).
-    expr: String,
-    /// Whether the expression needs `?` to unwrap the hard-error channel.
-    fallible: bool,
-}
-
-impl Matcher {
-    /// The expression as an `Option<Node>`.
-    fn call(&self) -> String {
-        if self.fallible {
-            format!("{}?", self.expr)
-        } else {
-            self.expr.clone()
+impl Rust<'_> {
+    /// The type a rule's function returns. `Node` is the untyped fallback, which the
+    /// shared driver cannot know about because it has no type to spell.
+    fn ret(&self, ret_ty: &str) -> String {
+        match ret_ty.is_empty() {
+            true => "Node".to_string(),
+            false => ret_ty.to_string(),
         }
     }
-}
 
-impl<'a> Gen<'a> {
-    fn run(mut self) -> Result<String> {
-        // Seed-and-grow covers direct left recursion only; indirect cycles would still
-        // recurse at the same position and overflow the stack.
-        if let Some(rule) = self.ir.rules.iter().find(|r| r.left_recursive_indirect) {
-            return Err(Diagnostic::new(
-                rule.span,
-                format!("rule `{}` is indirectly left-recursive", rule.name),
-            )
-            .note("seed-and-grow handles direct left recursion only; see `PLAN.md` §6.3")
-            .note("rewrite the cycle so the recursion is direct, or use repetition"));
-        }
-
-        // Nothing honours `(error)` yet, and ungated it would run in the normal pass and
-        // reject valid input — wrong, not merely unhelpful.
-        if let Some(rule) = self.ir.rules.iter().find(|r| r.second_pass_only) {
-            return Err(Diagnostic::new(
-                rule.span,
-                format!("rule `{}` is an error-recovery rule", rule.name),
-            )
-            .note(
-                "`(error)` rules must be gated to the second, error-reporting pass; the \
-                 two-pass driver arrives in milestone 9",
-            )
-            .note(
-                "emitting one as an ordinary alternative would let it match during a \
-                 normal parse and reject valid input",
-            ));
-        }
-
-        if let Some(types) = &self.types {
-            action::check_arena_fields(types)?;
-        }
-
-        // Entry point first, next to `new`. A declare-before-use target would emit last.
-        self.prelude()?;
-        self.entry_point();
-        for rule in &self.ir.rules {
-            self.rule(rule)?;
-        }
-        self.out.push_str("}\n");
-        if let Some(types) = &self.types {
-            let root = types.rust(types.rule_ty(self.ir.rule(self.ir.start)));
-            self.out.push_str(&action::declarations(types)?);
-            let _ = write!(
-                self.out,
-                "
-/// A successful parse: every node, and a handle to the one the start rule produced.
-/// The handle is only meaningful against this `ast`.
-#[derive(Clone, Debug)]
-#[allow(dead_code)]
-pub struct Parsed {{
-    pub ast: Ast,
-    pub root: {root},
-}}
-"
-            );
-        }
-        self.token_tables();
-        Ok(self.out)
-    }
-
-    /// Whether the grammar declared an AST, and so gets typed nodes.
-    fn typed(&self) -> bool {
-        self.types.is_some()
-    }
-
-    /// The Rust type a rule's function returns.
-    fn ret_ty(&self, rule: &Rule) -> String {
-        match &self.types {
-            Some(t) => t.rust(t.rule_ty(rule)),
+    fn rule_ret(&self, rule: &Rule, types: Option<&Types>) -> String {
+        match types {
+            Some(t) => self.ty_text(t.rule_ty(rule), t),
             None => "Node".to_string(),
         }
     }
+}
 
-    /// Rules that need a memo cache: those asking for one, plus the left-recursive ones,
-    /// which need somewhere to keep the seed whether or not the grammar asked.
-    fn memoised(&self) -> Vec<&Rule> {
-        self.ir
-            .rules
-            .iter()
-            .filter(|r| r.memo || r.left_recursive)
-            .collect()
+impl Backend for Rust<'_> {
+    /// Rust has no regex engine, so every pattern is compiled to a DFA the runtime walks
+    /// (`PLAN.md` §3). The generated parser therefore has no dependencies at all.
+    type Pattern = Dfa;
+
+    fn compile_pattern(&self, re: &str, flags: &str, span: Span) -> Result<Dfa> {
+        regex::build(re, flags, span)
+    }
+
+    fn typed(&self) -> bool {
+        self.typed
     }
 
     // ---- fixed scaffolding --------------------------------------------------
 
-    fn prelude(&mut self) -> Result<()> {
+    fn prelude(&self, ir: &Ir, memoised: &[&Rule], types: Option<&Types>) -> String {
         let rt = &self.opts.runtime;
         let name = &self.opts.parser_name;
-        let start = &self.ir.rule(self.ir.start).name;
+        let start = &ir.rule(ir.start).name;
 
-        let (node_import, tree_note) = if self.typed() {
+        let (node_import, tree_note) = if self.typed {
             (
                 "",
                 "Nodes are the types the grammar's `ast { … }` block declares, held in\n// the `Ast` arena at the end of this file.",
@@ -229,19 +130,18 @@ pub struct Parsed {{
         // One cache per memoised rule, since each holds that rule's own result type.
         let mut fields = String::new();
         let mut inits = String::new();
-        for rule in self.memoised() {
-            let ty = self.ret_ty(rule);
-            let m = self.memo_field(rule);
+        for rule in memoised {
+            let ty = self.rule_ret(rule, types);
+            let m = memo_field(&self.method_name(rule));
             let _ = writeln!(fields, "    {m}: rt::MemoCache<{ty}>,");
             let _ = write!(inits, ", {m}: Default::default()");
         }
-        if self.typed() {
+        if self.typed {
             fields.insert_str(0, "    /// Every node built so far.\n    pub ast: Ast,\n");
             inits.insert_str(0, ", ast: Ast::default()");
         }
 
-        let _ = write!(
-            self.out,
+        let mut out = format!(
             "\
 // @generated by pegen. Do not edit.
 //
@@ -281,26 +181,51 @@ impl {name} {{
 
         // The accessors the memo decorators take as `fn` pointers. A method and a field
         // may share a name in Rust, so each cache is reached by its own name.
-        let accessors: String = self
-            .memoised()
-            .iter()
-            .map(|rule| {
-                let (ty, m) = (self.ret_ty(rule), self.memo_field(rule));
-                format!(
-                    "
+        for rule in memoised {
+            let ty = self.rule_ret(rule, types);
+            let m = memo_field(&self.method_name(rule));
+            let _ = write!(
+                out,
+                "
     fn {m}(&mut self) -> &mut rt::MemoCache<{ty}> {{
         &mut self.{m}
     }}
 "
-                )
-            })
-            .collect();
-        self.out.push_str(&accessors);
-        Ok(())
+            );
+        }
+        out
     }
 
-    fn memo_field(&self, rule: &Rule) -> String {
-        format!("m_{}", self.method_name(rule))
+    fn entry_point(&self, start: &RuleCtx) -> String {
+        let method = &start.method;
+
+        // Typed nodes are handles into the arena, so the arena has to come back with the
+        // root — a handle on its own would mean nothing.
+        let (ret, ok) = match self.typed {
+            true => ("Parsed", "Ok(Parsed { ast: p.ast, root })"),
+            false => ("Node", "Ok(root)"),
+        };
+
+        format!(
+            "
+    /// Parse `source`, returning the tree the start rule produced.
+    pub fn parse(source: &str) -> Result<{ret}, ParseError> {{
+        let tokens = tokenize(source, &TABLE)?;
+        let mut p = Self::new(tokens);
+        match p.{method}()? {{
+            Some(root) => {ok},
+            None => Err(ParseError {{
+                msg: \"syntax error\".to_string(),
+                pos: p.s.byte_pos(),
+            }}),
+        }}
+    }}
+"
+        )
+    }
+
+    fn rules_end(&self) -> String {
+        "}\n".to_string()
     }
 
     /// The token tables, emitted last.
@@ -308,41 +233,24 @@ impl {name} {{
     /// Rust does not care where a `const` sits, and a reader opening the file wants the
     /// parser, not a wall of transition ranges. A target with declare-before-use rules
     /// would have to emit these first.
-    fn token_tables(&mut self) {
-        let literals = tokens::punctuation_literals(self.ir)
-            .iter()
-            .map(|l| quote(l))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let token_names = self
-            .tokens
-            .names
-            .iter()
-            .map(|n| quote(n))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let dfas: String = self
-            .tokens
-            .all()
-            .enumerate()
-            .map(|(i, d)| dfa_const(i, d))
-            .collect();
-        let token_patterns = self
-            .tokens
+    fn token_tables(&self, t: &Tokens<Dfa>, literals: &[&str]) -> String {
+        let literals = literals.iter().map(|l| quote(l)).collect::<Vec<_>>().join(", ");
+        let token_names = t.names.iter().map(|n| quote(n)).collect::<Vec<_>>().join(", ");
+        let dfas: String = t.all().enumerate().map(|(i, d)| dfa_const(i, d)).collect();
+        let token_patterns = t
             .patterns
             .iter()
             .enumerate()
             .map(|(i, (k, _))| format!("({k}, rt::Dfa {{ states: DFA_{i} }})"))
             .collect::<Vec<_>>()
             .join(", ");
-        let skip_start = self.tokens.patterns.len();
-        let skip_patterns = (skip_start..skip_start + self.tokens.skip.len())
+        let skip_start = t.patterns.len();
+        let skip_patterns = (skip_start..skip_start + t.skip.len())
             .map(|i| format!("rt::Dfa {{ states: DFA_{i} }}"))
             .collect::<Vec<_>>()
             .join(", ");
 
-        let _ = write!(
-            self.out,
+        format!(
             "
 // ---- token tables ----------------------------------------------------------
 
@@ -370,64 +278,18 @@ const SKIP_PATTERNS: &[rt::Dfa] = &[{skip_patterns}];
 // Each pattern compiled to a DFA by the generator. The runtime walks these and never
 // sees a regex, which is what keeps the token definitions portable data.
 {dfas}"
-        );
-    }
-
-    fn entry_point(&mut self) {
-        let rule = self.ir.rule(self.ir.start);
-        let start = self.method_name(rule);
-
-        // Typed nodes are handles into the arena, so the arena has to come back with the
-        // root — a handle on its own would mean nothing.
-        let (ret, ok) = if self.typed() {
-            ("Parsed", "Ok(Parsed { ast: p.ast, root })")
-        } else {
-            ("Node", "Ok(root)")
-        };
-
-        let _ = write!(
-            self.out,
-            "
-    /// Parse `source`, returning the tree the start rule produced.
-    pub fn parse(source: &str) -> Result<{ret}, ParseError> {{
-        let tokens = tokenize(source, &TABLE)?;
-        let mut p = Self::new(tokens);
-        match p.{start}()? {{
-            Some(root) => {ok},
-            None => Err(ParseError {{
-                msg: \"syntax error\".to_string(),
-                pos: p.s.byte_pos(),
-            }}),
-        }}
-    }}
-"
-        );
-    }
-
-    /// Resolve a token name to its table index.
-    fn token_index(&self, name: &str, rule: &Rule) -> Result<usize> {
-        self.tokens.index(name, rule, self.ir)
-    }
-
-    /// Rule names are prefixed to form method names.
-    ///
-    /// This is also how reserved words are handled: a rule called `if`, `loop` or `type`
-    /// would otherwise emit a method name that does not compile. The prefix makes every
-    /// rule name safe without a per-target keyword list.
-    fn method_name(&self, rule: &Rule) -> String {
-        format!("r_{}", rule.name)
+        )
     }
 
     // ---- rules --------------------------------------------------------------
 
-    fn rule(&mut self, rule: &Rule) -> Result<()> {
-        let method = self.method_name(rule);
-        let name = &rule.name;
+    fn rule_open(&self, cx: &RuleCtx) -> String {
+        let (method, name, cache) = (&cx.method, &cx.rule.name, &cx.memo_field);
+        let ret = self.ret(&cx.ret_ty);
 
-        // Left-recursive rules need the memo cache to hold the seed, so they get it
+        // Left-recursive rules need the memo cache to hold the seed, so they get one
         // whether or not the grammar asked for `(memo)`.
-        let cache = self.memo_field(rule);
-        let decorator = match (rule.left_recursive, rule.memo) {
+        let decorator = match (cx.left_rec, cx.memo) {
             (true, _) => Some(format!(
                 "rt::memo_left_rec(_p, Self::{cache}, Self::{method}_body)"
             )),
@@ -438,213 +300,118 @@ const SKIP_PATTERNS: &[rt::Dfa] = &[{skip_patterns}];
         // The body only needs a function of its own when something wraps it. Where that
         // does not happen the rule is one function, and the split stays a signal that
         // this rule is memoised.
-        let split = decorator.is_some() || self.opts.trace;
-        let body_fn = if split {
-            format!("{method}_body")
-        } else {
-            method.clone()
-        };
-
-        if split {
-            let call = match (&decorator, self.opts.trace) {
-                (Some(d), false) => d.replace("_p", "self"),
-                (Some(d), true) => format!("rt::traced(\"{name}\", self, |_p| {d})"),
-                (None, _) => format!("rt::traced(\"{name}\", self, Self::{method}_body)"),
-            };
-            let ret = self.ret_ty(rule);
-            let _ = write!(
-                self.out,
-                "
+        let mut out = String::new();
+        let body_fn = match cx.wrapped() {
+            false => method.clone(),
+            true => {
+                let call = match (&decorator, cx.trace) {
+                    (Some(d), false) => d.replace("_p", "self"),
+                    (Some(d), true) => format!("rt::traced(\"{name}\", self, |_p| {d})"),
+                    (None, _) => format!("rt::traced(\"{name}\", self, Self::{method}_body)"),
+                };
+                let _ = write!(
+                    out,
+                    "
     fn {method}(&mut self) -> PResult<{ret}> {{
         {call}
     }}
 "
-            );
-        }
+                );
+                format!("{method}_body")
+            }
+        };
 
-        let ret = self.ret_ty(rule);
-        let _ = write!(
-            self.out,
-            "\n    fn {body_fn}(&mut self) -> PResult<{ret}> {{\n"
-        );
-
-        match rule.kind {
-            RuleKind::Loop0 | RuleKind::Loop1 => self.loop_body(rule)?,
-            _ => self.alts_body(rule)?,
-        }
-
-        self.out.push_str("    }\n");
-        Ok(())
+        let _ = write!(out, "\n    fn {body_fn}(&mut self) -> PResult<{ret}> {{\n");
+        out
     }
 
-    /// The ordinary shape: try each alternative, resetting between them.
-    fn alts_body(&mut self, rule: &Rule) -> Result<()> {
-        self.out.push_str("        let _mark = self.s.mark();\n");
+    fn rule_close(&self, _cx: &RuleCtx) -> String {
+        "    }\n".to_string()
+    }
 
+    /// One deeper than an alternative's, because the loop's own block wraps it.
+    fn loop_indent(&self) -> usize {
+        4
+    }
+
+    // ---- alternatives -------------------------------------------------------
+
+    fn alts_open(&self, has_cut: bool) -> String {
+        let mut out = String::from("        let _mark = self.s.mark();\n");
         // `~` commits to an alternative: if the rest of it fails, the *rule* fails
         // rather than falling through to the next alternative. One flag serves them all,
         // because a cut alternative returns before the next one is reached.
-        if rule.alts.iter().any(alt_has_cut) {
-            self.out.push_str("        let mut _cut = false;\n");
+        if has_cut {
+            out.push_str("        let mut _cut = false;\n");
         }
-
-        for (i, alt) in rule.alts.iter().enumerate() {
-            let _ = write!(self.out, "\n        // {}\n", self.describe(rule, alt));
-            let _ = write!(self.out, "        'alt{i}: {{\n");
-
-            let bound = self.emit_items(alt, i, 3, rule)?;
-            let result = if self.typed() {
-                // Every node built by this alternative shares its span: from the token
-                // the alternative started on to the last one it consumed.
-                let value = self.alt_value(rule, alt, &bound)?;
-                format!(
-                    "            let _span = self.s.span_from(_mark);\n            return Ok(Some({value}));\n"
-                )
-            } else {
-                let children = self.build_children(&bound, rule, 3);
-                format!(
-                    "{children}            return Ok(Some(Node::rule(\"{}\", _children)));\n",
-                    rule.name
-                )
-            };
-            self.out.push_str(&result);
-            let _ = write!(self.out, "        }}\n        self.s.reset(_mark);\n");
-            // Only after an alternative that could have set the flag. Anywhere else it
-            // is provably false: a cut alternative returns at its own guard, so control
-            // never carries a set flag into the next one.
-            if alt_has_cut(alt) {
-                self.out.push_str("        if _cut { return Ok(None); }\n");
-            }
-        }
-
-        self.out.push_str("\n        Ok(None)\n");
-        Ok(())
+        out
     }
 
-    /// The value an alternative produces, in typed mode: its action, or the one item
-    /// that passes through.
-    fn alt_value(&self, rule: &Rule, alt: &Alt, bound: &[Bound]) -> Result<String> {
-        let types = self.types.as_ref().expect("typed mode");
-        let want = types.rule_ty(rule).clone();
-
-        // A gather rule is `e _loop0_M`: the first element, then the rest. Splicing them
-        // is what makes `s.e+` one flat list rather than a pair.
-        if rule.kind == RuleKind::Gather && bound.len() == 2 {
-            return Ok(format!(
-                "{{ let mut _v = vec![{}]; _v.extend({}); _v }}",
-                bound[0].var, bound[1].var
-            ));
-        }
-
-        let mut env: HashMap<String, Binding> = HashMap::new();
-        for b in bound {
-            let item = &alt.items[b.item];
-            if let Some(name) = &item.name {
-                let ty = types.item(&item.kind);
-                env.insert(
-                    name.clone(),
-                    Binding {
-                        var: b.var.clone(),
-                        ty,
-                    },
-                );
-            }
-        }
-
-        if let Some(act) = &alt.action {
-            let expr = act.expr.as_ref().expect("an AST is declared");
-            return Compiler::new(types, env, "_span").compile(expr, &want);
-        }
-
-        let candidates = crate::backend::schema::passthrough(alt);
-        let [one] = candidates.as_slice() else {
-            return Err(Diagnostic::new(
-                alt.span,
-                format!(
-                    "cannot tell what this alternative of `{}` produces",
-                    rule.name
-                ),
-            )
-            .note("give it an action, or bind the one item that is the result"));
-        };
-        let idx = alt
-            .items
-            .iter()
-            .position(|i| std::ptr::eq(i, *one))
-            .expect("the candidate came from this alternative");
-        let b = bound
-            .iter()
-            .find(|b| b.item == idx)
-            .expect("a pass-through candidate is always bound");
-        Ok(action::coerce(b.var.clone(), &types.item(&one.kind), &want))
+    fn alt_open(&self, i: usize, comment: &str) -> String {
+        format!("\n        // {comment}\n        'alt{i}: {{\n")
     }
 
-    /// `e*` and `e+`: repeat the single alternative until it stops matching.
-    fn loop_body(&mut self, rule: &Rule) -> Result<()> {
-        debug_assert_eq!(
-            rule.alts.len(),
-            1,
-            "loop rules have exactly one alternative"
-        );
-        let alt = &rule.alts[0];
+    fn alt_return(&self, _i: usize, value: &str) -> String {
+        // Every node built by this alternative shares its span: from the token the
+        // alternative started on to the last one it consumed.
+        format!(
+            "            let _span = self.s.span_from(_mark);\n            return Ok(Some({value}));\n"
+        )
+    }
 
-        let elem = match &self.types {
-            Some(t) => match t.rule_ty(rule) {
-                Ty::List(inner) => t.rust(inner),
-                other => t.rust(other),
-            },
-            None => "Node".to_string(),
-        };
+    fn generic_return(&self, _i: usize, rule: &str, children: &Children) -> String {
+        format!(
+            "{}            return Ok(Some(Node::rule(\"{rule}\", _children)));\n",
+            build_children(children)
+        )
+    }
 
-        let _ = write!(
-            self.out,
+    fn alt_close(&self, _i: usize, has_cut: bool) -> String {
+        let mut out = String::from("        }\n        self.s.reset(_mark);\n");
+        // Only after an alternative that could have set the flag. Anywhere else it is
+        // provably false: a cut alternative returns at its own guard, so control never
+        // carries a set flag into the next one.
+        if has_cut {
+            out.push_str("        if _cut { return Ok(None); }\n");
+        }
+        out
+    }
+
+    fn alts_end(&self) -> String {
+        "\n        Ok(None)\n".to_string()
+    }
+
+    // ---- loops --------------------------------------------------------------
+
+    fn loop_open(&self, cx: &LoopCtx) -> String {
+        let elem = self.ret(&cx.elem_ty);
+        let comment = cx.comment;
+        format!(
             "        let _start = self.s.mark();
         let mut _items: Vec<{elem}> = Vec::new();
         'outer: loop {{
             let _mark = self.s.mark();
-            // {}
+            // {comment}
             'alt0: {{
-",
-            self.describe(rule, alt)
-        );
+"
+        )
+    }
 
-        let bound = self.emit_items(alt, 0, 4, rule)?;
-
-        // The repeated element is the last item. For a gather's loop rule
-        // (`_loop0_M: sep e`) that drops the separator, which is what the notation
-        // promises: "the generated parse tree does not include the separator".
-        let Some(last) = bound.last() else {
-            return Err(Diagnostic::new(rule.span, "loop rule has no items"));
-        };
-        if last.optional {
-            return Err(Diagnostic::new(
-                rule.span,
-                "the repeated element of a loop cannot be optional",
-            ));
-        }
-
-        let _ = write!(
-            self.out,
-            "                _items.push({});
+    fn loop_push(&self, _cx: &LoopCtx, var: &str) -> String {
+        format!(
+            "                _items.push({var});
                 continue 'outer;
             }}
             self.s.reset(_mark);
             break 'outer;
         }}
-",
-            last.var
-        );
+"
+        )
+    }
 
-        // A loop is the one rule whose value is not built by an action: it is the list
-        // it just collected, or the same list wrapped as a generic node.
-        let value = match self.typed() {
-            true => "_items".to_string(),
-            false => format!("Node::rule({}, _items)", quote(&rule.name)),
-        };
-
-        if rule.kind == RuleKind::Loop1 {
-            let _ = write!(
-                self.out,
+    fn loop_close(&self, cx: &LoopCtx, value: &str) -> String {
+        match cx.min_one {
+            true => format!(
                 "
         if _items.is_empty() {{
             self.s.reset(_start);
@@ -652,194 +419,138 @@ const SKIP_PATTERNS: &[rt::Dfa] = &[{skip_patterns}];
         }}
         Ok(Some({value}))
 "
-            );
-        } else {
-            let _ = write!(self.out, "\n        Ok(Some({value}))\n");
+            ),
+            false => format!("\n        Ok(Some({value}))\n"),
         }
-        Ok(())
+    }
+
+    fn generic_list(&self, rule: &str, items: &str) -> String {
+        format!("Node::rule({}, {items})", quote(rule))
+    }
+
+    fn gather_value(&self, first: &str, rest: &str) -> String {
+        format!("{{ let mut _v = vec![{first}]; _v.extend({rest}); _v }}")
     }
 
     // ---- items --------------------------------------------------------------
 
-    fn emit_items(
-        &mut self,
-        alt: &Alt,
-        alt_idx: usize,
-        indent: usize,
-        rule: &Rule,
-    ) -> Result<Vec<Bound>> {
-        let pad = "    ".repeat(indent);
-        let mut bound = Vec::new();
+    fn step_cut(&self, s: &Step) -> String {
+        format!("{}_cut = true;\n", s.pad)
+    }
 
-        for (i, item) in alt.items.iter().enumerate() {
-            let var = format!("v{i}");
-            match &item.kind {
-                // Matches nothing and binds nothing; it only records that everything
-                // after it in this alternative is now committed.
-                ItemKind::Cut => {
-                    let _ = writeln!(self.out, "{pad}_cut = true;");
-                }
-                // `&&e` fails through the hard-error channel instead of backtracking,
-                // keeping the position where the grammar stopped agreeing.
-                ItemKind::Forced(inner) => {
-                    let m = self.matcher(inner, rule)?;
-                    let expected = quote(&self.describe_kind(inner));
-                    let _ = writeln!(
-                        self.out,
-                        "{pad}let Some({var}) = {} else {{\
-                         \n{pad}    return Err(self.s.forced_error({expected}));\
-                         \n{pad}}};",
-                        m.call()
-                    );
-                    bound.push(Bound {
-                        var,
-                        optional: false,
-                        item: i,
-                    });
-                }
+    fn step_match(&self, s: &Step, var: &str, m: &Matcher) -> String {
+        format!(
+            "{pad}let Some({var}) = {} else {{ break 'alt{}; }};\n",
+            self.matcher(m),
+            s.alt,
+            pad = s.pad,
+        )
+    }
 
-                ItemKind::Lookahead { positive, inner } => {
-                    let m = self.matcher(inner, rule)?;
-                    let test = if *positive { "!_ok" } else { "_ok" };
-                    let _ = write!(
-                        self.out,
-                        "{pad}{{
+    fn step_forced(&self, s: &Step, var: &str, m: &Matcher, expected: &str) -> String {
+        format!(
+            "{pad}let Some({var}) = {} else {{\
+             \n{pad}    return Err(self.s.forced_error({}));\
+             \n{pad}}};\n",
+            self.matcher(m),
+            self.str_lit(expected),
+            pad = s.pad,
+        )
+    }
+
+    fn step_lookahead(&self, s: &Step, m: &Matcher, positive: bool) -> String {
+        let test = match positive {
+            true => "!_ok",
+            false => "_ok",
+        };
+        format!(
+            "{pad}{{
 {pad}    let _la = self.s.mark();
 {pad}    let _ok = {}.is_some();
 {pad}    self.s.reset(_la);
-{pad}    if {test} {{ break 'alt{alt_idx}; }}
+{pad}    if {test} {{ break 'alt{}; }}
 {pad}}}
 ",
-                        m.call()
-                    );
-                }
-
-                ItemKind::Optional(inner) => {
-                    let m = self.matcher(inner, rule)?;
-                    let _ = writeln!(self.out, "{pad}let {var} = {};", m.call());
-                    bound.push(Bound {
-                        var,
-                        optional: true,
-                        item: i,
-                    });
-                }
-
-                other => {
-                    let m = self.matcher(other, rule)?;
-                    let _ = writeln!(
-                        self.out,
-                        "{pad}let Some({var}) = {} else {{ break 'alt{alt_idx}; }};",
-                        m.call()
-                    );
-                    bound.push(Bound {
-                        var,
-                        optional: false,
-                        item: i,
-                    });
-                }
-            }
-        }
-        Ok(bound)
+            self.matcher(m),
+            s.alt,
+            pad = s.pad,
+        )
     }
 
-    /// The expression that matches a single leaf.
-    fn matcher(&self, kind: &ItemKind, rule: &Rule) -> Result<Matcher> {
-        // The matchers all yield a `Token`. Typed code wants exactly that; generic code
-        // wants it as a tree node, so it is wrapped here rather than at every use.
-        let tok = |expr: String| Matcher {
-            expr: match self.typed() {
-                true => expr,
-                false => format!("{expr}.map(Node::Token)"),
-            },
-            fallible: false,
+    fn step_optional(&self, s: &Step, var: &str, m: &Matcher) -> String {
+        format!("{}let {var} = {};\n", s.pad, self.matcher(m))
+    }
+
+    fn matcher(&self, m: &Matcher) -> String {
+        // The token matchers all yield a `Token`. Typed code wants exactly that; generic
+        // code wants it as a tree node, so it is wrapped here rather than at every use.
+        let tok = |expr: String| match self.typed {
+            true => expr,
+            false => format!("{expr}.map(Node::Token)"),
         };
 
-        Ok(match kind {
-            ItemKind::Rule(id) => {
-                let callee = self.method_name(self.ir.rule(*id));
-                Matcher {
-                    expr: format!("self.{callee}()"),
-                    fallible: true,
-                }
-            }
-            ItemKind::Token(name) if name == ENDMARKER => tok("self.s.expect_end()".into()),
-            ItemKind::Token(name) => {
-                let kind = self.token_index(name, rule)?;
+        match m {
+            // The one matcher with a hard-error channel to unwrap: a rule can fail the
+            // whole parse, where a token match only fails to match.
+            Matcher::Rule { method } => format!("self.{method}()?"),
+            Matcher::EndMarker => tok("self.s.expect_end()".into()),
+            Matcher::Token { kind, name } => {
                 tok(format!("self.s.expect_kind({kind} /* {name} */)"))
             }
-            ItemKind::Keyword(k) => tok(format!("self.s.expect_literal({})", quote(k))),
-            // A soft keyword is an identifier matched by text, so it needs to know which
-            // declared type the identifiers are. By convention that is `NAME`.
-            ItemKind::SoftKeyword(k) => {
-                let kind = self.token_index("NAME", rule)?;
-                tok(format!("self.s.expect_soft_keyword({kind}, {})", quote(k)))
-            }
-            // Nesting beyond one level cannot occur: the desugarer lifts groups into
-            // rules, so an inner kind is always a leaf.
-            ItemKind::Optional(_)
-            | ItemKind::Lookahead { .. }
-            | ItemKind::Forced(_)
-            | ItemKind::Cut => {
-                return Err(Diagnostic::new(
-                    rule.span,
-                    "unexpected nested item; the IR should be flat",
-                ));
-            }
-        })
-    }
-
-    /// Assemble the children vector from the bound variables.
-    fn build_children(&self, bound: &[Bound], rule: &Rule, indent: usize) -> String {
-        let pad = "    ".repeat(indent);
-
-        // A gather rule is `e _loop0_M`; splicing the loop's children in place of the
-        // node itself turns a nested pair into a flat list, which is what the grammar
-        // author wrote and what makes the tree readable.
-        if rule.kind == RuleKind::Gather && bound.len() == 2 {
-            return format!(
-                "{pad}let mut _children: Vec<Node> = vec![{}];\n\
-                 {pad}if let Node::Rule {{ children, .. }} = {} {{\n\
-                 {pad}    _children.extend(children);\n\
-                 {pad}}}\n",
-                bound[0].var, bound[1].var
-            );
-        }
-
-        if bound.iter().all(|b| !b.optional) {
-            let names: Vec<&str> = bound.iter().map(|b| b.var.as_str()).collect();
-            return format!(
-                "{pad}let _children: Vec<Node> = vec![{}];\n",
-                names.join(", ")
-            );
-        }
-
-        let mut s = format!("{pad}let mut _children: Vec<Node> = Vec::new();\n");
-        for b in bound {
-            if b.optional {
-                let _ = write!(
-                    s,
-                    "{pad}if let Some(_x) = {} {{ _children.push(_x); }}\n",
-                    b.var
-                );
-            } else {
-                let _ = write!(s, "{pad}_children.push({});\n", b.var);
+            Matcher::Literal { text } => tok(format!("self.s.expect_literal({})", quote(text))),
+            Matcher::SoftKeyword { kind, text } => {
+                tok(format!("self.s.expect_soft_keyword({kind}, {})", quote(text)))
             }
         }
-        s
-    }
-
-    /// A short rendering of an alternative, for the comment above its code. Grammar
-    /// notation, not Rust, so it is the same string every backend wants.
-    fn describe(&self, rule: &Rule, alt: &Alt) -> String {
-        Notation::new(self.ir).alt(rule, alt)
-    }
-
-    /// One item on its own, for a forced item's error message.
-    fn describe_kind(&self, kind: &ItemKind) -> String {
-        Notation::new(self.ir).kind(kind)
     }
 }
 
-fn quote(s: &str) -> String {
-    format!("{s:?}")
+/// Assemble the children vector from the bound variables.
+fn build_children(children: &Children) -> String {
+    let pad = "            ";
+    match children {
+        // Splicing the loop's children in place of the node itself turns a nested pair
+        // into a flat list, which is what the grammar author wrote and what makes the
+        // tree readable.
+        Children::Gather { first, rest } => format!(
+            "{pad}let mut _children: Vec<Node> = vec![{first}];\n\
+             {pad}if let Node::Rule {{ children, .. }} = {rest} {{\n\
+             {pad}    _children.extend(children);\n\
+             {pad}}}\n"
+        ),
+        Children::All(vars) => format!(
+            "{pad}let _children: Vec<Node> = vec![{}];\n",
+            vars.join(", ")
+        ),
+        Children::Mixed(bound) => {
+            let mut s = format!("{pad}let mut _children: Vec<Node> = Vec::new();\n");
+            for b in *bound {
+                let _ = match b.optional {
+                    true => writeln!(s, "{pad}if let Some(_x) = {} {{ _children.push(_x); }}", b.var),
+                    false => writeln!(s, "{pad}_children.push({});", b.var),
+                };
+            }
+            s
+        }
+    }
+}
+
+/// Render one automaton as a `const` table.
+fn dfa_const(i: usize, dfa: &Dfa) -> String {
+    let mut out = format!("const DFA_{i}: &[rt::DfaState] = &[\n");
+    for st in &dfa.states {
+        let t = st
+            .transitions
+            .iter()
+            .map(|(lo, hi, to)| format!("({lo}, {hi}, {to})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(
+            out,
+            "    rt::DfaState {{ transitions: &[{t}], accepting: {} }},",
+            st.accepting
+        );
+    }
+    out.push_str("];\n");
+    out
 }

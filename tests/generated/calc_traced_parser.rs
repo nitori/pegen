@@ -282,6 +282,80 @@ pub struct Parsed {
     pub root: ExprRef,
 }
 
+// ---- dump ------------------------------------------------------------------
+//
+// One canonical rendering of the tree, byte for byte the same as the one a parser
+// generated for any other target produces — which is what lets the differential harness
+// diff two backends' ASTs rather than only their generic trees. The format is fixed by
+// the generator, not by this file; see `src/backend/dump.rs`.
+
+#[allow(dead_code, clippy::all)]
+fn dump_operator(v: Operator) -> String {
+    match v {
+        Operator::Add => "Add",
+        Operator::Sub => "Sub",
+        Operator::Mul => "Mul",
+        Operator::Div => "Div",
+    }
+    .to_string()
+}
+
+#[allow(dead_code, clippy::all)]
+fn dump_unaryop(v: Unaryop) -> String {
+    match v {
+        Unaryop::Neg => "Neg",
+    }
+    .to_string()
+}
+
+#[allow(dead_code, clippy::all)]
+impl Ast {
+    pub fn dump_expr(&self, r: ExprRef) -> String {
+        let _n = &self[r];
+        match &_n.kind {
+            ExprKind::BinOp { left, op, right } => {
+                let mut _s = String::from("(BinOp left=");
+                _s.push_str(&self.dump_expr(*left));
+                _s.push_str(" op=");
+                _s.push_str(&dump_operator(*op));
+                _s.push_str(" right=");
+                _s.push_str(&self.dump_expr(*right));
+                _s.push_str(")");
+                _s
+            }
+            ExprKind::UnaryOp { op, operand } => {
+                let mut _s = String::from("(UnaryOp op=");
+                _s.push_str(&dump_unaryop(*op));
+                _s.push_str(" operand=");
+                _s.push_str(&self.dump_expr(*operand));
+                _s.push_str(")");
+                _s
+            }
+            ExprKind::Num { value } => {
+                let mut _s = String::from("(Num value=");
+                _s.push_str(&rt::dump_str(value));
+                _s.push_str(")");
+                _s
+            }
+            ExprKind::Name { id } => {
+                let mut _s = String::from("(Name id=");
+                _s.push_str(&rt::dump_str(id));
+                _s.push_str(")");
+                _s
+            }
+        }
+    }
+}
+
+#[allow(dead_code, clippy::all)]
+impl Parsed {
+    /// The whole tree as canonical text.
+    pub fn dump(&self) -> String {
+        let _a = &self.ast;
+        _a.dump_expr(self.root)
+    }
+}
+
 // ---- token tables ----------------------------------------------------------
 
 /// Punctuation the grammar mentions, longest first, so that the tokeniser matches `**`

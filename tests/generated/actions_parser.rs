@@ -552,6 +552,89 @@ pub struct Parsed {
     pub root: ModuleRef,
 }
 
+// ---- dump ------------------------------------------------------------------
+//
+// One canonical rendering of the tree, byte for byte the same as the one a parser
+// generated for any other target produces — which is what lets the differential harness
+// diff two backends' ASTs rather than only their generic trees. The format is fixed by
+// the generator, not by this file; see `src/backend/dump.rs`.
+
+#[allow(dead_code, clippy::all)]
+impl Ast {
+    pub fn dump_module(&self, r: ModuleRef) -> String {
+        let _n = &self[r];
+        let mut _s = String::from("(module items=");
+        _s.push_str(&format!("[{}]", _n.items.iter().map(|_x| self.dump_item(*_x)).collect::<Vec<_>>().join(" ")));
+        _s.push_str(")");
+        _s
+    }
+
+    pub fn dump_item(&self, r: ItemRef) -> String {
+        let _n = &self[r];
+        match &_n.kind {
+            ItemKind::Let { name, value } => {
+                let mut _s = String::from("(Let name=");
+                _s.push_str(&rt::dump_str(name));
+                _s.push_str(" value=");
+                _s.push_str(&self.dump_expr(*value));
+                _s.push_str(")");
+                _s
+            }
+            ItemKind::Group { items } => {
+                let mut _s = String::from("(Group items=");
+                _s.push_str(&format!("[{}]", items.iter().map(|_x| self.dump_item(*_x)).collect::<Vec<_>>().join(" ")));
+                _s.push_str(")");
+                _s
+            }
+        }
+    }
+
+    pub fn dump_expr(&self, r: ExprRef) -> String {
+        let _n = &self[r];
+        match &_n.kind {
+            ExprKind::Num { value } => {
+                let mut _s = String::from("(Num value=");
+                _s.push_str(&rt::dump_str(value));
+                _s.push_str(")");
+                _s
+            }
+            ExprKind::Ref { name } => {
+                let mut _s = String::from("(Ref name=");
+                _s.push_str(&rt::dump_str(name));
+                _s.push_str(")");
+                _s
+            }
+            ExprKind::Call { name, args } => {
+                let mut _s = String::from("(Call name=");
+                _s.push_str(&rt::dump_str(name));
+                _s.push_str(" args=");
+                _s.push_str(&format!("[{}]", args.iter().map(|_x| self.dump_expr(*_x)).collect::<Vec<_>>().join(" ")));
+                _s.push_str(")");
+                _s
+            }
+        }
+    }
+
+    pub fn dump_binding(&self, r: BindingRef) -> String {
+        let _n = &self[r];
+        let mut _s = String::from("(binding key=");
+        _s.push_str(&rt::dump_str(&_n.key));
+        _s.push_str(" value=");
+        _s.push_str(&self.dump_expr(_n.value));
+        _s.push_str(")");
+        _s
+    }
+}
+
+#[allow(dead_code, clippy::all)]
+impl Parsed {
+    /// The whole tree as canonical text.
+    pub fn dump(&self) -> String {
+        let _a = &self.ast;
+        _a.dump_module(self.root)
+    }
+}
+
 // ---- token tables ----------------------------------------------------------
 
 /// Punctuation the grammar mentions, longest first, so that the tokeniser matches `**`

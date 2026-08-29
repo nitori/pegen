@@ -347,6 +347,72 @@ pub struct Parsed {
     pub root: ValueRef,
 }
 
+// ---- dump ------------------------------------------------------------------
+//
+// One canonical rendering of the tree, byte for byte the same as the one a parser
+// generated for any other target produces — which is what lets the differential harness
+// diff two backends' ASTs rather than only their generic trees. The format is fixed by
+// the generator, not by this file; see `src/backend/dump.rs`.
+
+#[allow(dead_code, clippy::all)]
+impl Ast {
+    pub fn dump_value(&self, r: ValueRef) -> String {
+        let _n = &self[r];
+        match &_n.kind {
+            ValueKind::Object { members } => {
+                let mut _s = String::from("(Object members=");
+                _s.push_str(&format!("[{}]", members.iter().map(|_x| self.dump_member(*_x)).collect::<Vec<_>>().join(" ")));
+                _s.push_str(")");
+                _s
+            }
+            ValueKind::Array { items } => {
+                let mut _s = String::from("(Array items=");
+                _s.push_str(&format!("[{}]", items.iter().map(|_x| self.dump_value(*_x)).collect::<Vec<_>>().join(" ")));
+                _s.push_str(")");
+                _s
+            }
+            ValueKind::Str { value } => {
+                let mut _s = String::from("(Str value=");
+                _s.push_str(&rt::dump_str(value));
+                _s.push_str(")");
+                _s
+            }
+            ValueKind::Num { value } => {
+                let mut _s = String::from("(Num value=");
+                _s.push_str(&rt::dump_str(value));
+                _s.push_str(")");
+                _s
+            }
+            ValueKind::Bool { value } => {
+                let mut _s = String::from("(Bool value=");
+                _s.push_str(&rt::dump_bool(*value));
+                _s.push_str(")");
+                _s
+            }
+            ValueKind::Null => "(Null)".to_string(),
+        }
+    }
+
+    pub fn dump_member(&self, r: MemberRef) -> String {
+        let _n = &self[r];
+        let mut _s = String::from("(Member key=");
+        _s.push_str(&rt::dump_str(&_n.key));
+        _s.push_str(" value=");
+        _s.push_str(&self.dump_value(_n.value));
+        _s.push_str(")");
+        _s
+    }
+}
+
+#[allow(dead_code, clippy::all)]
+impl Parsed {
+    /// The whole tree as canonical text.
+    pub fn dump(&self) -> String {
+        let _a = &self.ast;
+        _a.dump_value(self.root)
+    }
+}
+
 // ---- token tables ----------------------------------------------------------
 
 /// Punctuation the grammar mentions, longest first, so that the tokeniser matches `**`

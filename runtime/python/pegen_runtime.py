@@ -124,6 +124,60 @@ def node_repr(self):
     return f"{type(self).__name__}({fields})"
 
 
+# ---- dumping a typed tree ---------------------------------------------------
+#
+# A grammar with an `ast { … }` block gets a generated `Ast.dump_*` per declared type;
+# these are the leaves those routines bottom out in. They live here, not in generated
+# code, for the reason everything else in this file does: escaping is agreed once per
+# target rather than once per grammar. The counterparts in `src/runtime/mod.rs` produce
+# character-for-character the same text, which is what the differential harness rests
+# on — see `src/backend/dump.rs` for the format.
+
+
+def dump_str(s):
+    """A string, quoted and escaped."""
+    out = ['"']
+    for c in s:
+        if c == "\\":
+            out.append("\\\\")
+        elif c == '"':
+            out.append('\\"')
+        elif c == "\n":
+            out.append("\\n")
+        elif c == "\r":
+            out.append("\\r")
+        elif c == "\t":
+            out.append("\\t")
+        elif ord(c) < 0x20 or ord(c) == 0x7F:
+            out.append(f"\\x{ord(c):02x}")
+        else:
+            out.append(c)
+    out.append('"')
+    return "".join(out)
+
+
+def dump_int(i):
+    return str(i)
+
+
+def dump_float(f):
+    """Shortest text that round-trips, which is what Rust's `{:?}` gives too."""
+    return repr(f)
+
+
+def dump_bool(b):
+    return "true" if b else "false"
+
+
+def dump_token(t):
+    """A token, as its matched text.
+
+    The kind is not printed: two backends agree on the text they matched, and the
+    numbering of declared types is the generator's business.
+    """
+    return dump_str(t.text)
+
+
 class ParseError(Exception):
     """A hard failure: the parse cannot continue.
 

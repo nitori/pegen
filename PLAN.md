@@ -459,6 +459,24 @@ Any divergence is a backend bug, and it is found automatically. This is the sing
 highest-value piece of infrastructure in the project and it is cheap once AST
 serialisation exists. Build it before the third backend, not after.
 
+**As built at milestone 6.** `tests/differential.rs`, over four grammars: `expr.peg` for
+the generic-tree path, and `calc.peg`, `json.peg` and `actions.peg` for the typed one.
+
+The typed half is the part the sketch above underestimated, and the reason is worth
+recording. "Once AST serialisation exists" was doing a lot of work: nothing serialised a
+typed AST, and the obvious way to fix that — let each backend emit its own dump — is
+wrong. Two hand-written formats that happen to agree today are free to drift, and a
+harness that reports a formatting difference as a parsing difference is worse than none.
+So the format is fixed in `src/backend/dump.rs` down to the literal text between the
+fields, and a backend is asked only how to reach a field and how to join strings. The
+scalar leaves are runtime functions (`dump_str` and its neighbours), because escaping is
+exactly the sort of fiddly agreement that should be made once per target rather than once
+per grammar.
+
+Every generated parser therefore answers `parse(src).dump()`, whatever its start rule
+produces. That is a debugging affordance worth having on its own; the harness is what
+pays for it.
+
 ---
 
 ## 8. Backend architecture
@@ -515,6 +533,38 @@ You cannot design a good N-target interface from one target. Write the Rust back
 the trait when adding the second backend, where the real axes of variation become
 visible. This is the single biggest simplification available to the initial attempt, and
 it costs nothing: the extraction is mechanical once two concrete emitters exist.
+
+#### What it became, at milestone 6
+
+`src/backend/target.rs`, split four ways so an implementation can be split across files
+too: `Naming` (identifiers, keyword escaping, string literals), `Actions` (the §4
+expression forms), `Declarations` (the §5 types, plus the canonical dump), and `Backend`
+(the parser itself). Around 45 methods rather than the 15–25 guessed above, and the
+overrun is worth being honest about: it is not abstraction that grew, it is that a
+backend renders more distinct constructs than the estimate counted — every step kind,
+every alternative and loop boundary, the prelude and the token table. Each one is a
+handful of lines per target and none of them makes a decision.
+
+The driver is `src/backend/emit.rs`, and it took *more* than the sketch expected. Every
+one of these was being decided twice, once per emitter, and is now decided once: which
+rules need a memo cache, what each rule and item produces, the order items bind in, how a
+gather splices its separator away, which item an action-less alternative passes through,
+which item a loop repeats, what the token table holds, what a grammar with an `(error)`
+rule or an indirect left-recursive cycle is told, the whole action-DSL traversal, and the
+walk over declared types. The two prose explanations of several of those had already
+begun to diverge, which is the failure mode the extraction was really for.
+
+Two hooks exist only because Rust needs them and a dynamic target does not, and both have
+a do-nothing default: `Actions::coerce` (wrap a bare `T` where `T?` is wanted) and
+`Actions::var_use` (clone a binding named twice). A third, `Declarations::ty_text`,
+returns the empty string for Python — the driver asks how a type is spelled and a
+dynamically typed target has no answer. Designing the interface from Rust alone would
+have baked all three in as unconditional, which is exactly the argument for waiting.
+
+The extraction was verified by requiring both backends' output to stay **byte-identical**
+across every grammar in the tree and both trace modes. That is the property worth having
+for a refactor of a code generator: the test suite proves the output still works, and the
+byte comparison proves it is still the same output.
 
 ### Choose the second backend for maximum contrast
 
@@ -741,20 +791,27 @@ against.
 ## 11. Open questions
 
 - ~~**Backend interface**~~ — *decided, see §8:* fixed in-tree backends behind a thin
-  trait; no templates, no plugins. Remaining sub-question: **which languages ship first**,
-  which matters only for sequencing (see §8, "maximum contrast").
+  trait; no templates, no plugins. *Built at 6* — `src/backend/target.rs`, and §8 records
+  what it became. Remaining sub-question: **which languages ship first**, which matters
+  only for sequencing (see §8, "maximum contrast"). C is still the one that would test
+  the interface hardest.
 - ~~**Typed or untyped action DSL?**~~ — *decided at 4a, see §4:* typed over structure
   and node types, untyped below that. Scalars are four opaque built-in names the backend
-  maps, so the DSL never has to model a target's type system. Remaining sub-question:
-  whether a backend ever needs `identifier` and `string` to differ, which only a second
-  backend can answer.
+  maps, so the DSL never has to model a target's type system. ~~*Sub-question: whether a
+  backend ever needs `identifier` and `string` to differ.*~~ — *answered at 6: no.* Python
+  wanted exactly what Rust wanted from the four names, and the only place the two targets
+  differ on a scalar at all is how a literal is spelled (`"x".to_string()` against `"x"`),
+  which is one method. A target where they had to differ would need a type system the DSL
+  is deliberately not modelling.
 - **Do externs get a portable default?** For a handful (`flatten`, projection) the answer
   is clearly yes — they should be builtins. Where exactly is the line?
 - ~~**What regex syntax is portable?**~~ — *decided, see §3:* the subset is whatever
-  `src/regex/parse.rs` accepts, checked for every target during desugaring. Remaining
-  sub-question: whether any real target's engine rejects something in the subset. The
-  answer is only findable by writing a second backend, and the differential harness (§7)
-  is where it would show up.
+  `src/regex/parse.rs` accepts, checked for every target during desugaring. ~~*Remaining
+  sub-question: whether any real target's engine rejects something in the subset.*~~ —
+  *answered at 6 for Python: no.* Every pattern in the tree re-renders through
+  `regex::source` and Python's `re` accepts all of them, and the harness compares what
+  they tokenise rather than only that they compile. That is one engine, not a proof; a
+  target with a weaker engine would still show up here first.
 - **`\d \w \s` and `i` are Unicode, which matches Python but not JavaScript.** Since the
   front end is `regex-syntax`, these resolve exactly as the `regex` crate resolves them —
   Unicode-aware — and the DFA is over scalar ranges, so Unicode matching costs nothing.

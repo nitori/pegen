@@ -122,6 +122,58 @@ impl fmt::Debug for Node {
     }
 }
 
+// ---- dumping a typed tree ---------------------------------------------------
+//
+// A grammar with an `ast { … }` block gets a generated `Ast::dump_*` per declared type;
+// these are the leaves those routines bottom out in. They live here, not in generated
+// code, for the reason everything else in this file does: escaping is agreed once per
+// target rather than once per grammar. The counterparts in `runtime/python` produce
+// character-for-character the same text, which is what the differential harness rests
+// on — see `src/backend/dump.rs` for the format.
+
+/// A string, quoted and escaped.
+pub fn dump_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                out.push_str(&format!("\\x{:02x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+pub fn dump_int(i: i64) -> String {
+    i.to_string()
+}
+
+/// Shortest text that round-trips, which is what Python's `repr` gives too.
+pub fn dump_float(f: f64) -> String {
+    format!("{f:?}")
+}
+
+pub fn dump_bool(b: bool) -> String {
+    match b {
+        true => "true".to_string(),
+        false => "false".to_string(),
+    }
+}
+
+/// A token, as its matched text. The kind is not printed: two backends agree on the
+/// text they matched, and the numbering of declared types is the generator's business.
+pub fn dump_token(t: &Token) -> String {
+    dump_str(&t.text)
+}
+
 // ---- errors -----------------------------------------------------------------
 
 /// A hard failure: the parse cannot continue.

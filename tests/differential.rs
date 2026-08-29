@@ -4,17 +4,44 @@
 //! Rust the oracle: every other backend is diffed against it, so a divergence is not
 //! "a bug somewhere" but "a bug in that backend".
 //!
-//! The Python parser is generated fresh each run rather than checked in. It is not the
-//! reviewable artifact the Rust one is — nothing here reads it — and regenerating costs
-//! milliseconds.
+//! Both halves of the generator are covered here, and the second half is the one that
+//! matters. `expr.peg` declares no `ast { … }` block, so it exercises the generic-tree
+//! path and nothing else — which for a long time was all this harness compared, leaving
+//! the action DSL, the arena and the typed emission (milestone 4, the core bet) never
+//! crossing a backend boundary at all. The other three grammars close that: they are
+//! diffed on the canonical dump of their *typed* AST, whose format is fixed once in
+//! `src/backend/dump.rs` so that neither backend can quietly invent its own.
+//!
+//! What each grammar is here for:
+//!
+//! | Grammar | Path | Reaches |
+//! |---|---|---|
+//! | `expr.peg` | generic `Node` | the untyped tree, left recursion, precedence |
+//! | `calc.peg` | typed | left recursion into an arena, an enumeration field |
+//! | `json.peg` | typed | nested lists, a product type, `&&`, string escapes |
+//! | `actions.peg` | typed | `??`, `flatten`, `~`, the empty list, token fields |
+//!
+//! The Python parsers are generated fresh each run rather than checked in. They are not
+//! the reviewable artifact the Rust ones are — nothing here reads them — and
+//! regenerating costs milliseconds.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use pegen::backend::python;
+use pegen::runtime::Node;
 
 mod expr {
     include!("generated/expr_parser.rs");
+}
+mod calc {
+    include!("generated/calc_parser.rs");
+}
+mod json {
+    include!("generated/json_parser.rs");
+}
+mod actions {
+    include!("generated/actions_parser.rs");
 }
 
 /// Inputs both parsers must agree on, including ones that must be rejected: an error
@@ -42,12 +69,87 @@ const EXPR_CORPUS: &[&str] = &[
     "1 @ 2",
 ];
 
+/// The same shapes again, but through the typed path: every tree here is built by an
+/// action into an arena, and `op` is an enumeration rather than a node.
+const CALC_CORPUS: &[&str] = &[
+    "1",
+    "x",
+    "1 + 2",
+    "1 - 2 - 3",
+    "1 + 2 * 3",
+    "(1 + 2) * 3",
+    "-x",
+    "- -x",
+    "1.5 / 2",
+    "a * b + c * d",
+    "1 +",
+    "(1",
+    "",
+    "1 $ 2",
+];
+
+/// Nesting, a product type (`Member`), forced items, and the escapes that make the
+/// dump's own string rendering worth diffing.
+const JSON_CORPUS: &[&str] = &[
+    "1",
+    "-1.5e10",
+    "true",
+    "false",
+    "null",
+    "\"\"",
+    "\"a\\tb\"",
+    "\"quote:\\\" backslash:\\\\\"",
+    "\"café\"",
+    "[]",
+    "{}",
+    "[1, 2, 3]",
+    "[[], [[]]]",
+    "{\"a\": 1}",
+    "{\"a\": [1, {\"b\": null}], \"c\": true}",
+    // A whole document rather than a snippet, so the corpus is not only shapes someone
+    // thought to write down.
+    include_str!("fixtures/sample.json"),
+    // Rejected. `&&` makes the missing bracket a hard error rather than a backtrack, so
+    // the reported position is part of what has to agree.
+    "[1, 2",
+    "{\"a\": 1",
+    "{1: 2}",
+    "[1,]",
+    "",
+    "nul",
+];
+
+/// The corners of the action DSL that no real grammar here reaches.
+const ACTIONS_CORPUS: &[&str] = &[
+    "",
+    "let x = 1",
+    // `??` — the optional did not match, so the default is built instead.
+    "let x =",
+    "let x = y",
+    "let x = call f(1, 2)",
+    // `?? []` — an absent argument list becomes the empty one.
+    "let x = call f()",
+    "let a = 1 let b = 2",
+    // `flatten` — a list of lists of items becomes one list.
+    "group { let a = 1 let b = 2 }",
+    "group { }",
+    // `~` commits: once `call` is seen, a malformed call is an error rather than a
+    // backtrack into `atom`.
+    "let x = call",
+    "let x = call f(",
+    "let",
+];
+
 /// Run the generated Python parser over `inputs`, returning one line each.
 ///
 /// `None` when there is no python3 to ask, so the suite still runs without one.
-/// Everything crosses the process boundary hex-encoded, so no escaping convention has
-/// to agree between the two languages.
+/// Inputs cross the process boundary hex-encoded, so no argument-quoting convention has
+/// to agree between the two languages; results come back as text, in UTF-8 (see
+/// `PYTHONIOENCODING` below).
 fn python_trees(grammar: &str, name: &str, inputs: &[&str]) -> Option<Vec<String>> {
+    // A typed parse answers `dump()`; an untyped one is a generic `Node`, which the
+    // runtime renders. Asking the result rather than the grammar keeps this driver the
+    // same for every case.
     const DRIVER: &str = "\
 import importlib.util, sys
 spec = importlib.util.spec_from_file_location('generated', sys.argv[1])
@@ -57,7 +159,8 @@ from pegen_runtime import sexp
 for hexed in sys.argv[2:]:
     src = bytes.fromhex(hexed).decode()
     try:
-        print(sexp(m.Parser.parse(src)))
+        tree = m.Parser.parse(src)
+        print(tree.dump() if hasattr(tree, 'dump') else sexp(tree))
     except Exception as e:
         print('!' + str(e))
 ";
@@ -80,6 +183,12 @@ for hexed in sys.argv[2:]:
         // Windows-backed mount — a stale cache once made this harness compare against a
         // runtime that was no longer on disk, and a test that can lie is worse than none.
         .env("PYTHONDONTWRITEBYTECODE", "1")
+        // Without this, `sys.stdout` uses the platform's default encoding — the console
+        // code page on Windows, not UTF-8. `sample.json` contains `☃` and `日本語`, so a
+        // cp1252 stdout raises `UnicodeEncodeError` inside the driver and the harness
+        // reports an encoding accident as a backend divergence. The inputs were already
+        // safe, being hex; this makes the results safe too.
+        .env("PYTHONIOENCODING", "utf-8")
         .output()
         .ok()?;
 
@@ -88,52 +197,117 @@ for hexed in sys.argv[2:]:
         "the generated Python parser failed to run:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    // `lines` already drops the `\r` that Windows adds in text mode.
     Some(
         String::from_utf8(out.stdout)
-            .expect("utf-8")
+            .expect("utf-8, which PYTHONIOENCODING guarantees")
             .lines()
             .map(str::to_string)
             .collect(),
     )
 }
 
-/// The Rust side of the same corpus, in the same one-line-per-input form.
-fn rust_trees(inputs: &[&str]) -> Vec<String> {
-    inputs
-        .iter()
-        .map(|src| match expr::Parser::parse(src) {
-            Ok(node) => node.sexp(),
-            Err(e) => format!("!{e}"),
-        })
-        .collect()
+/// The Rust side of one corpus, in the same one-line-per-input form.
+///
+/// A macro rather than a function because each generated parser is its own module with
+/// its own `Parser` and its own result type; there is no trait tying them together, and
+/// inventing one for a test would be inventing an interface the generator does not have.
+macro_rules! rust_trees {
+    ($m:ident, $corpus:expr, $render:expr) => {
+        $corpus
+            .iter()
+            .map(|src| match $m::Parser::parse(src) {
+                Ok(tree) => $render(&tree),
+                Err(e) => format!("!{e}"),
+            })
+            .collect::<Vec<String>>()
+    };
 }
 
-#[test]
-fn the_two_backends_build_the_same_generic_tree() {
-    let grammar = include_str!("../grammar/expr.peg");
-    let Some(theirs) = python_trees(grammar, "expr", EXPR_CORPUS) else {
+/// Compare one grammar's two parsers over one corpus.
+fn agree(grammar: &str, name: &str, corpus: &[&str], ours: Vec<String>) {
+    let Some(theirs) = python_trees(grammar, name, corpus) else {
         eprintln!("skipped: no python3");
         return;
     };
-    let ours = rust_trees(EXPR_CORPUS);
 
     assert_eq!(ours.len(), theirs.len(), "one line per input");
-    for ((src, a), b) in EXPR_CORPUS.iter().zip(&ours).zip(&theirs) {
+    for ((src, a), b) in corpus.iter().zip(&ours).zip(&theirs) {
         assert_eq!(a, b, "backends disagree on {src:?}");
     }
 }
 
 #[test]
-fn the_corpus_covers_both_outcomes() {
+fn the_two_backends_build_the_same_generic_tree() {
+    let ours = rust_trees!(expr, EXPR_CORPUS, |n: &Node| n.sexp());
+    agree(
+        include_str!("../grammar/expr.peg"),
+        "expr",
+        EXPR_CORPUS,
+        ours,
+    );
+}
+
+#[test]
+fn the_two_backends_build_the_same_typed_tree() {
+    let ours = rust_trees!(calc, CALC_CORPUS, |p: &calc::Parsed| p.dump());
+    agree(
+        include_str!("../grammar/calc.peg"),
+        "calc",
+        CALC_CORPUS,
+        ours,
+    );
+}
+
+#[test]
+fn the_two_backends_agree_on_nested_nodes_and_string_escapes() {
+    let ours = rust_trees!(json, JSON_CORPUS, |p: &json::Parsed| p.dump());
+    agree(
+        include_str!("../grammar/json.peg"),
+        "json",
+        JSON_CORPUS,
+        ours,
+    );
+}
+
+#[test]
+fn the_two_backends_agree_on_every_corner_of_the_action_dsl() {
+    let ours = rust_trees!(actions, ACTIONS_CORPUS, |p: &actions::Parsed| p.dump());
+    agree(
+        include_str!("fixtures/actions.peg"),
+        "actions",
+        ACTIONS_CORPUS,
+        ours,
+    );
+}
+
+#[test]
+fn the_corpora_cover_both_outcomes() {
     // A harness that only ever saw successes would not be checking the error path, and
     // a stray `!` prefix on every line would still pass.
-    let ours = rust_trees(EXPR_CORPUS);
-    assert!(
-        ours.iter().any(|t| t.starts_with('!')),
-        "no rejected input in the corpus"
-    );
-    assert!(
-        ours.iter().any(|t| !t.starts_with('!')),
-        "no accepted input in the corpus"
-    );
+    let corpora = [
+        ("expr", rust_trees!(expr, EXPR_CORPUS, |n: &Node| n.sexp())),
+        (
+            "calc",
+            rust_trees!(calc, CALC_CORPUS, |p: &calc::Parsed| p.dump()),
+        ),
+        (
+            "json",
+            rust_trees!(json, JSON_CORPUS, |p: &json::Parsed| p.dump()),
+        ),
+        (
+            "actions",
+            rust_trees!(actions, ACTIONS_CORPUS, |p: &actions::Parsed| p.dump()),
+        ),
+    ];
+    for (name, trees) in &corpora {
+        assert!(
+            trees.iter().any(|t| t.starts_with('!')),
+            "no rejected input in the {name} corpus"
+        );
+        assert!(
+            trees.iter().any(|t| !t.starts_with('!')),
+            "no accepted input in the {name} corpus"
+        );
+    }
 }
