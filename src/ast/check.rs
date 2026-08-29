@@ -1,12 +1,8 @@
-//! Check every action against the declared AST.
+//! Check every action against the declared AST — the payoff of declaring it rather than
+//! inferring it.
 //!
-//! This is the payoff of declaring the AST rather than inferring it: a misspelled node,
-//! a missing field, a list where a single value belongs, a binding that does not exist —
-//! all become grammar errors here, pointing at the action that got it wrong.
-//!
-//! Checking runs on the surface tree, before desugaring, so that every binding still
-//! refers to something the author wrote. Nothing here needs the synthetic rules, and
-//! inventing types for them would be work with no reader.
+//! Runs on the surface tree, before desugaring, so that every binding still refers to
+//! something the author wrote and no synthetic rule needs a type invented for it.
 
 use std::collections::{HashMap, HashSet};
 
@@ -52,11 +48,8 @@ struct Checker<'a> {
     rule_ty: HashMap<&'a str, Ty>,
 }
 
-/// Typing for action expressions alone, which needs nothing but the declarations.
-///
-/// Split out because the Rust backend needs exactly this and nothing else: to decide
-/// where a value has to be wrapped in `Some`, and to work out what a synthetic rule
-/// returns. One implementation, used by the checker and by codegen.
+/// Typing for action expressions alone. One implementation, shared by the checker and by
+/// codegen, so the two cannot disagree about what an expression produces.
 pub struct Exprs<'a> {
     pub schema: &'a Schema,
 }
@@ -86,9 +79,8 @@ impl<'a> Checker<'a> {
             return self.exprs.ty(expr, &env);
         }
 
-        // No action: exactly one item passes through. Bindings win if there are any,
-        // otherwise rule references — so `start: expression ENDMARKER` and `'(' a=e ')'`
-        // both have one candidate, tokens and literals not being values anyone wants.
+        // Bindings win where there are any, otherwise rule references: tokens and
+        // literals are not values anyone wants to pass through.
         let candidates = self.passthrough_candidates(alt);
         match candidates.as_slice() {
             [one] => self.item_ty(&one.item),
@@ -426,10 +418,8 @@ fn unify(a: &Ty, b: &Ty, span: Span, op: &str) -> Result<Ty> {
     Err(Diagnostic::new(span, format!("`{op}` needs both sides to agree, but they are `{a}` and `{b}`")))
 }
 
-/// The closest of `candidates` to `name`, if one is close enough to be worth suggesting.
-///
 /// A misspelt node name is the failure mode declaring the AST exists to catch, so it is
-/// worth spending a few lines to name the intended one.
+/// worth a few lines to name the intended one.
 fn nearest<'a>(name: &str, candidates: impl Iterator<Item = &'a str>) -> Option<&'a str> {
     let limit = match name.len() {
         0..=3 => 1,

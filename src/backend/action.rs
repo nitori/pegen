@@ -1,20 +1,9 @@
 //! Compiling an action-DSL expression, once, for every target.
 //!
-//! The expression has already been checked against the declared AST, so nothing here
-//! reports a type error — it looks types up only to decide *what* is being built:
-//! whether a name is a binding or a field-less variant, whether a field access goes
-//! through the arena, which constructor argument fills which field.
-//!
-//! Every one of those questions has the same answer in every language, which is why this
-//! walk is shared and only its renderings ([`Actions`]) are not. The two differences
-//! that looked structural at milestone 6 turned out not to be, and both are handled by a
-//! hook with a do-nothing default:
-//!
-//! * **Rust moves a binding named once and clones one named twice.** Hence the use
-//!   counting below and [`Actions::var_use`]. Python shares by reference, so a name is
-//!   just a name.
-//! * **Rust wraps a bare `T` where `T?` is wanted.** Hence [`Actions::coerce`], which in
-//!   a dynamically typed target is the identity.
+//! The expression is already checked against the declared AST, so nothing here reports a
+//! type error; types are looked up only to decide what is being built. Those answers are
+//! the same in every language, so the walk is shared and only its renderings
+//! ([`Actions`]) are not.
 
 use std::collections::HashMap;
 
@@ -27,7 +16,6 @@ use crate::meta::cst::{Arg, Expr, ExprKind};
 
 /// What a binding name resolves to inside an action.
 pub struct Binding {
-    /// The variable the item was bound to.
     pub var: String,
     pub ty: Ty,
 }
@@ -36,10 +24,10 @@ pub struct Compiler<'a, B: Actions> {
     b: &'a B,
     types: &'a Types<'a>,
     env: HashMap<String, Binding>,
-    /// The expression holding the current alternative's span. Spans are attached
-    /// automatically (`PLAN.md` §4), so this never appears in what the author wrote.
+    /// Spans are attached automatically (`PLAN.md` §4), so this never appears in what
+    /// the author wrote.
     span_var: String,
-    /// How often each binding is named, so a value used once can be moved.
+    /// So a value named once can be moved rather than cloned.
     uses: HashMap<String, usize>,
 }
 
@@ -59,7 +47,6 @@ impl<'a, B: Actions> Compiler<'a, B> {
         }
     }
 
-    /// Compile `e`, producing a value of type `want`.
     pub fn compile(&mut self, e: &Expr, want: &Ty) -> Result<String> {
         self.b.begin_action();
         self.uses.clear();
@@ -68,7 +55,6 @@ impl<'a, B: Actions> Compiler<'a, B> {
         Ok(self.b.coerce(code, &ty, want))
     }
 
-    /// The bindings as types, for looking an expression's type up.
     fn tyenv(&self) -> HashMap<&str, Ty> {
         self.env
             .iter()
@@ -80,7 +66,6 @@ impl<'a, B: Actions> Compiler<'a, B> {
         expr_ty(self.types.schema, e, &self.tyenv())
     }
 
-    /// The declared type `decl`, packaged for a renderer.
     fn decl_spec<'d>(&self, decl: &'d str, span: crate::diag::Span) -> Result<OwnedDecl<'d>> {
         Ok(OwnedDecl {
             decl,
@@ -153,8 +138,7 @@ impl<'a, B: Actions> Compiler<'a, B> {
                 Ok((self.b.cons(&hc, &tc), tt))
             }
 
-            // The left side is optional by construction, so this is the one place an
-            // optional is unwrapped.
+            // The left side is optional by construction: the one place one is unwrapped.
             ExprKind::Default(l, r) => {
                 let (lc, _) = self.expr(l, &Ty::Opt(Box::new(want.clone())))?;
                 let (rc, rt) = self.expr(r, want)?;
@@ -190,8 +174,7 @@ impl<'a, B: Actions> Compiler<'a, B> {
 
     fn apply(&self, name: &str, args: &[Arg], e: &Expr) -> Result<(String, Ty)> {
         if let Some((decl, variant)) = self.types.schema.variant(name) {
-            // Arguments arrive in whatever order the author wrote them; a constructor
-            // wants them in declaration order.
+            // Driven by the declaration, since the author may write them in any order.
             let mut fields: Vec<(String, String)> = Vec::new();
             for field in &variant.fields {
                 let arg = args
@@ -236,7 +219,7 @@ impl<'a, B: Actions> Compiler<'a, B> {
     }
 }
 
-/// A [`DeclSpec`] that owns its strings, since the caller builds them on the fly.
+/// A [`DeclSpec`] owning its strings, since the caller builds them on the fly.
 struct OwnedDecl<'a> {
     decl: &'a str,
     name: String,
@@ -255,7 +238,6 @@ impl OwnedDecl<'_> {
     }
 }
 
-/// The element type of a list, where one is expected.
 fn elem_of(want: &Ty) -> Ty {
     match want {
         Ty::List(t) => (**t).clone(),

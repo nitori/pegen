@@ -1,8 +1,7 @@
 //! Source positions, spans and diagnostics.
 //!
-//! Every CST and IR node carries a [`Span`] back into the grammar file. This is
-//! deliberate: without it, later milestones cannot report `grammar.peg:42:7` when an
-//! action names an unknown AST node, and retrofitting spans through an IR is miserable.
+//! Every CST and IR node carries a [`Span`], because retrofitting them through an IR
+//! later is miserable and without one nothing can report `grammar.peg:42:7`.
 
 use std::fmt;
 

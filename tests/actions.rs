@@ -1,8 +1,7 @@
 //! The action DSL and the declared AST it is checked against.
 //!
-//! The bet milestone 4 makes is that declaring the AST buys real checking, so most of
-//! what follows is negative: each construct is broken on purpose to prove the checker
-//! notices. A construct nobody can break is a construct nobody is checking.
+//! Mostly negative: each construct is broken on purpose to prove the checker notices,
+//! because a construct nobody can break is a construct nobody is checking.
 
 use pegen::ast::{Schema, Ty};
 use pegen::meta::cst::{Expr, ExprKind};

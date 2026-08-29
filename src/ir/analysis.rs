@@ -1,8 +1,7 @@
 //! Analyses over the flat IR.
 //!
-//! Currently just left-recursion detection. Seed-and-grow handles the direct case; the
-//! indirect one is out of scope per `PLAN.md` §6.3, so detection must be complete even
-//! though the implementation is not, or the rejection is unsound.
+//! Seed-and-grow handles only direct left recursion (`PLAN.md` §6.3), so detection here
+//! must still be complete — an incomplete one would reject soundly-written grammars.
 
 use crate::ir::{Ir, ItemKind, RuleId, RuleKind};
 
@@ -23,10 +22,8 @@ pub fn mark_left_recursion(ir: &mut Ir) {
     }
 }
 
-/// Which rules can match the empty string.
-///
-/// Needed because an item only occupies leading position when everything before it is
-/// nullable: in `a: b? a`, the recursive reference really is leading.
+/// Which rules can match the empty string — needed because an item occupies leading
+/// position only when everything before it is nullable, as `a` does in `a: b? a`.
 fn nullability(ir: &Ir) -> Vec<bool> {
     let mut nullable = vec![false; ir.rules.len()];
 
@@ -88,8 +85,6 @@ fn leading_calls(ir: &Ir, id: RuleId, nullable: &[bool]) -> Vec<RuleId> {
     out
 }
 
-/// Every rule an item can call, including through wrappers.
-///
 /// Lookaheads count: `x: &x …` calls `x` at the same position and recurses just as
 /// fatally as a plain reference would.
 fn collect_rules(kind: &ItemKind, out: &mut Vec<RuleId>) {

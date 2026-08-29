@@ -1,16 +1,8 @@
 //! How Python spells an action-DSL expression.
 //!
-//! Shorter than the Rust equivalent, and every difference is the language rather than
-//! the design:
-//!
-//! * **No temporaries.** Rust binds each constructor argument first, so that an argument
-//!   reading the arena does not share a borrow with the allocation it feeds. Python has
-//!   no borrow checker and the nesting is fine as written.
-//! * **No clones, and no coercion.** Rust moves a binding used once and clones one used
-//!   twice, and wraps a bare `T` where `T?` is wanted; Python objects are shared by
-//!   reference and `None` needs no wrapper, so both hooks keep their do-nothing default.
-//! * **Concatenation is an operator.** `a ++ b` is `a + b`, and `a :: b` is `[a] + b`,
-//!   where Rust needs a block to build the vector.
+//! Shorter than the Rust equivalent because there is no borrow checker to appease: no
+//! temporaries before an allocation, and `var_use` and `coerce` both keep their
+//! do-nothing defaults.
 
 use std::cell::Cell;
 
@@ -51,9 +43,7 @@ impl Actions for Python<'_> {
         format!("[{head}] + {tail}")
     }
 
-    /// The default must not be evaluated when the optional matched, and the optional
-    /// must not be evaluated twice — hence the walrus rather than
-    /// `a if a is not None else b`.
+    /// A walrus rather than `a if a is not None else b`, which would evaluate `a` twice.
     fn default(&self, opt: &str, alt: &str) -> String {
         let n = self.fresh.get();
         self.fresh.set(n + 1);
@@ -100,7 +90,6 @@ impl Actions for Python<'_> {
     }
 }
 
-/// `t.text` is the matched text; anything else is the token's value.
 fn value_attr(field: &str) -> &'static str {
     match field {
         "text" => "text",
@@ -108,6 +97,5 @@ fn value_attr(field: &str) -> &'static str {
     }
 }
 
-/// Where the walrus targets `??` needs come from: a counter on the backend, so that two
-/// `??` in one action do not share a name.
+/// Counts walrus targets, so two `??` in one action do not share a name.
 pub type Fresh = Cell<usize>;

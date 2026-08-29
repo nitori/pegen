@@ -1,18 +1,9 @@
 //! The shared driver: one walk of the IR, for every target.
 //!
-//! This is where milestone 6's extraction actually paid. Before it, the Rust and Python
-//! emitters each decided — separately, in prose that had already begun to diverge —
-//! which rules need a memo cache, which alternatives can commit, which item a loop
-//! repeats, which one an action-less alternative passes through, how a gather splices
-//! its separator away, and what a grammar with an `(error)` rule should be told. None of
-//! those answers depends on the target. Two copies of an answer are two chances to
-//! drift, and a grammar that meant different things in different targets is precisely
-//! the bug the differential harness (`PLAN.md` §7) exists to catch — better not to make
-//! it possible.
-//!
-//! So the shape is: this module decides, [`Backend`] spells. The emitted text is
-//! assembled here in the order every target needs it; each piece of it comes back from
-//! a trait method that knows nothing except how its own construct is written down.
+//! This module decides, [`Backend`] spells. Nothing decided here depends on the target,
+//! and two copies of a target-independent answer are two chances to drift — a grammar
+//! meaning different things in different targets is the bug the differential harness
+//! (`PLAN.md` §7) exists to catch, so better not to make it expressible.
 
 use std::collections::HashMap;
 
@@ -29,7 +20,6 @@ use crate::backend::Bound;
 use crate::diag::{Diagnostic, Result};
 use crate::ir::{Alt, Ir, ItemKind, Rule, RuleKind};
 
-/// Compile a grammar to one target's source.
 pub fn generate<B: Backend>(ir: &Ir, b: &B, trace: bool) -> Result<String> {
     let types = match &ir.schema {
         Some(schema) => Some(Types::new(ir, schema, b)?),
@@ -55,11 +45,10 @@ pub fn generate<B: Backend>(ir: &Ir, b: &B, trace: bool) -> Result<String> {
 
 /// Constructs the front end accepts but no backend can honour yet.
 ///
-/// Refused here rather than at parse: the grammar notation is the same for every target,
-/// and a construct that is merely unimplemented should still parse, dump and check.
+/// Refused here rather than at parse, so that a merely unimplemented construct can still
+/// parse, dump and check.
 fn reject_unsupported(ir: &Ir) -> Result<()> {
-    // Seed-and-grow covers direct left recursion only; an indirect cycle would recurse
-    // at the same position and overflow the stack.
+    // An indirect cycle would recurse at the same position and overflow the stack.
     if let Some(rule) = ir.rules.iter().find(|r| r.left_recursive_indirect) {
         return Err(Diagnostic::new(
             rule.span,
@@ -69,8 +58,7 @@ fn reject_unsupported(ir: &Ir) -> Result<()> {
         .note("rewrite the cycle so the recursion is direct, or use repetition"));
     }
 
-    // Nothing honours `(error)` yet, and ungated it would run in the normal pass and
-    // reject valid input — wrong, not merely unhelpful.
+    // Ungated, one of these would run in the normal pass and reject valid input.
     if let Some(rule) = ir.rules.iter().find(|r| r.second_pass_only) {
         return Err(Diagnostic::new(
             rule.span,
@@ -127,13 +115,12 @@ impl<'a, B: Backend> Emit<'a, B> {
         Ok(self.out)
     }
 
-    /// Whether the grammar declared an AST, and so gets typed nodes.
     fn typed(&self) -> bool {
         self.types.is_some()
     }
 
-    /// Rules that need a memo cache: those asking for one, plus the left-recursive ones,
-    /// which need somewhere to keep the seed whether or not the grammar asked.
+    /// Left-recursive rules get a cache whether or not the grammar asked, since
+    /// seed-and-grow needs somewhere to keep the seed.
     fn memoised(&self) -> Vec<&'a Rule> {
         self.ir
             .rules
@@ -155,7 +142,7 @@ impl<'a, B: Backend> Emit<'a, B> {
         }
     }
 
-    /// How a rule's result is spelled. Empty for a dynamically typed target.
+    /// Empty for a dynamically typed target.
     fn ret_ty(&self, rule: &Rule) -> String {
         match &self.types {
             Some(t) => self.b.ty_text(t.rule_ty(rule), t),
@@ -180,7 +167,6 @@ impl<'a, B: Backend> Emit<'a, B> {
         Ok(())
     }
 
-    /// The ordinary shape: try each alternative, resetting between them.
     fn alts_body(&mut self, rule: &Rule) -> Result<()> {
         let any_cut = rule.alts.iter().any(alt_has_cut);
         self.out.push_str(&self.b.alts_open(any_cut));
@@ -213,7 +199,7 @@ impl<'a, B: Backend> Emit<'a, B> {
         debug_assert_eq!(rule.alts.len(), 1, "loop rules have exactly one alternative");
         let alt = &rule.alts[0];
 
-        // The list's element, not the list: a loop's own type is `T*`.
+        // The element, not the list: a loop rule's own type is already `T*`.
         let elem_ty = match &self.types {
             Some(t) => match t.rule_ty(rule) {
                 Ty::List(inner) => self.b.ty_text(inner, t),
@@ -232,9 +218,8 @@ impl<'a, B: Backend> Emit<'a, B> {
 
         let bound = self.items(alt, 0, self.b.loop_indent(), true, rule)?;
 
-        // The repeated element is the last item. For a gather's loop rule
-        // (`_loop0_M: sep e`) that drops the separator, which is what the notation
-        // promises: "the generated parse tree does not include the separator".
+        // Taking the last item is what drops a gather's separator (`_loop0_M: sep e`),
+        // which the notation promises does not reach the tree.
         let Some(last) = bound.last() else {
             return Err(Diagnostic::new(rule.span, "loop rule has no items"));
         };
@@ -246,8 +231,7 @@ impl<'a, B: Backend> Emit<'a, B> {
         }
         self.out.push_str(&self.b.loop_push(&cx, &last.var));
 
-        // A loop is the one rule whose value is not built by an action: it is the list
-        // it just collected, or the same list wrapped as a generic node.
+        // The one rule whose value no action builds: it is the list just collected.
         let value = match self.typed() {
             true => "_items".to_string(),
             false => self.b.generic_list(&rule.name, "_items"),
@@ -287,8 +271,6 @@ impl<'a, B: Backend> Emit<'a, B> {
             };
 
             let text = match &item.kind {
-                // Matches nothing and binds nothing; it only records that everything
-                // after it in this alternative is now committed.
                 ItemKind::Cut => self.b.step_cut(&s),
 
                 ItemKind::Forced(inner) => {
@@ -320,7 +302,6 @@ impl<'a, B: Backend> Emit<'a, B> {
         Ok(bound)
     }
 
-    /// Resolve one leaf to the matcher a backend renders.
     fn matcher(&self, kind: &ItemKind, rule: &Rule) -> Result<Matcher> {
         Ok(match kind {
             ItemKind::Rule(id) => Matcher::Rule {
@@ -332,14 +313,14 @@ impl<'a, B: Backend> Emit<'a, B> {
                 name: name.clone(),
             },
             ItemKind::Keyword(k) => Matcher::Literal { text: k.clone() },
-            // A soft keyword is an identifier matched by text, so it needs to know which
-            // declared type the identifiers are. By convention that is `NAME`.
+            // Matched by text, so it needs whichever declared type the identifiers are;
+            // by convention `NAME`.
             ItemKind::SoftKeyword(k) => Matcher::SoftKeyword {
                 kind: self.tokens.index("NAME", rule, self.ir)?,
                 text: k.clone(),
             },
-            // Nesting beyond one level cannot occur: the desugarer lifts groups into
-            // rules, so an inner kind is always a leaf.
+            // Unreachable: the desugarer lifts groups into rules, so an inner kind is
+            // always a leaf.
             ItemKind::Optional(_)
             | ItemKind::Lookahead { .. }
             | ItemKind::Forced(_)
@@ -358,8 +339,7 @@ impl<'a, B: Backend> Emit<'a, B> {
         let types = self.types.as_ref().expect("typed mode");
         let want = types.rule_ty(rule).clone();
 
-        // A gather rule is `e _loop0_M`: the first element, then the rest. Splicing them
-        // is what makes `s.e+` one flat list rather than a pair.
+        // Splicing `e _loop0_M` is what makes `s.e+` one flat list rather than a pair.
         if rule.kind == RuleKind::Gather && bound.len() == 2 {
             return Ok(self.b.gather_value(&bound[0].var, &bound[1].var));
         }
@@ -409,7 +389,6 @@ impl<'a, B: Backend> Emit<'a, B> {
     }
 }
 
-/// What an untyped alternative's children are, before anyone spells them.
 fn children<'b>(bound: &'b [Bound], rule: &Rule) -> Children<'b> {
     if rule.kind == RuleKind::Gather && bound.len() == 2 {
         return Children::Gather {
@@ -423,21 +402,19 @@ fn children<'b>(bound: &'b [Bound], rule: &Rule) -> Children<'b> {
     }
 }
 
-/// Walk the declared AST once, emitting each type through the backend.
 fn declarations<B: Backend>(b: &B, types: &Types) -> Result<String> {
     use crate::backend::schema::Shape;
     use crate::backend::target::{DeclSpec, FieldSpec, VariantSpec};
 
     let mut out = b.decls_header();
-    // Kept so the arena can be emitted once, after every type it holds.
+    // Collected so the arena can be emitted once, after every type it holds.
     let mut slots: Vec<(String, String, String, Shape)> = Vec::new();
 
     for decl in &types.schema.decls {
         let name = types.name(&decl.name).to_string();
         let shape = types.shape(&decl.name);
 
-        // An enumeration's values carry nothing, so they need no arena slot and no
-        // handle — the value itself is the whole node.
+        // The value is the whole node, so there is no slot and no handle.
         if shape == Shape::Value {
             let variants = decl
                 .variants

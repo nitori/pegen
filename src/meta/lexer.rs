@@ -1,13 +1,12 @@
-//! Tokeniser for grammar files.
+//! Tokeniser for grammar files, hand-written because it is the bootstrap.
 //!
-//! This is hand-written on purpose — it is the bootstrap. Milestone 3 replaces it with a
-//! generated, declarative tokeniser; until then it implements the two structural modes
-//! that the grammar-file language needs (see `PLAN.md` §3, Axis B):
+//! It implements the two structural modes the grammar-file language needs (`PLAN.md` §3,
+//! Axis B):
 //!
-//! * `layout`   — INDENT / DEDENT / NEWLINE, because multi-line alternatives are
-//!                indentation-delimited (`rule:` NEWLINE INDENT `| alt` ... DEDENT).
+//! * `layout` — INDENT / DEDENT / NEWLINE, since multi-line alternatives are
+//!   indentation-delimited (`rule:` NEWLINE INDENT `| alt` … DEDENT).
 //! * `brackets` — newlines are not significant inside `(`, `[` or `{`, so actions may
-//!                span lines.
+//!   span lines.
 
 use crate::diag::{Diagnostic, Pos, Result, Span};
 use crate::meta::token::{TokKind, Token};
@@ -139,10 +138,8 @@ impl Lexer {
         Ok(self.out)
     }
 
-    /// Measure indentation and emit INDENT / DEDENT.
-    ///
-    /// Returns `false` at end of input. Blank and comment-only lines are skipped
-    /// entirely — they neither produce a NEWLINE nor affect the indent stack.
+    /// Blank and comment-only lines are skipped entirely: they neither produce a NEWLINE
+    /// nor affect the indent stack.
     fn handle_line_start(&mut self) -> Result<bool> {
         let mut width: u32 = 0;
         loop {
@@ -254,18 +251,16 @@ impl Lexer {
             return self.lex_string(c, start);
         }
 
-        // A regex literal, but only directly after `=` or `|` — the positions where a
-        // token pattern can appear. Elsewhere `@` introduces a meta and `/` is an
-        // ordinary operator, so this needs no lexer mode.
+        // Only directly after `=` or `|`, the positions where a token pattern can
+        // appear; elsewhere `@` introduces a meta and `/` is an ordinary operator, so
+        // this needs no lexer mode.
         if (c == '/' || c == '@') && self.after_pattern_marker() {
             return self.lex_regex(c, start);
         }
 
-        // Everything else is a single-character operator. Keeping operators
-        // single-character is deliberate: the parser never needs multi-character
-        // operators (`&&` is two `&` tokens, exactly as in CPython's metagrammar), and
-        // action bodies are captured as raw source slices rather than re-assembled from
-        // tokens, so `->` and `<=` inside an action survive untouched.
+        // Operators stay single-character on purpose: `&&` is two `&` tokens as in
+        // CPython's metagrammar, and action bodies are captured as raw source slices, so
+        // `->` and `<=` inside one survive untouched.
         self.bump();
         let text = c.to_string();
         match c {

@@ -1,8 +1,8 @@
 //! Surface-syntax coverage for the grammar-file front end.
 //!
-//! Milestone 1 accepts the **full** PEP 617 surface, including constructs whose semantics
-//! land in later milestones. These tests pin that down, so that "not implemented yet"
-//! never leaks back into "does not parse".
+//! The front end accepts the full PEP 617 surface, including constructs no backend
+//! implements yet. These pin that down, so "not implemented" never leaks back into
+//! "does not parse".
 
 use pegen::meta::cst::{Atom, AtomKind, Item};
 use pegen::meta::{self, lexer};
@@ -192,8 +192,8 @@ fn dollar_expands_to_a_trailing_endmarker() {
 
 #[test]
 fn the_meta_grammar_parses_itself() {
-    // The precondition for milestone 8: if the bootstrap parser cannot read
-    // `grammar/meta.peg`, that file cannot be the source of its replacement.
+    // The precondition for self-hosting: a bootstrap parser that cannot read
+    // `grammar/meta.peg` can never be replaced from it.
     let src = include_str!("../grammar/meta.peg");
     let ir = pegen::compile(src).expect("meta.peg must compile");
     assert!(

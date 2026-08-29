@@ -1,8 +1,7 @@
 //! Parse a token pattern and check it against the portable subset.
 //!
-//! `regex-syntax` does the parsing. What is left here is the subset check, which is the
-//! part that is actually ours — and it reads cleanly at this level because the `Hir` has
-//! already resolved classes to explicit ranges and named the constructs we care about.
+//! `regex-syntax` does the parsing; the subset check is ours, and reads cleanly at this
+//! level because the `Hir` has already resolved classes to explicit ranges.
 
 use regex_syntax::ParserBuilder;
 use regex_syntax::hir::{self, Hir, HirKind};
@@ -89,9 +88,8 @@ fn check(hir: &Hir, span: Span, pattern: &str) -> Result<()> {
                      which no token needs",
                 ));
             }
-            // An unbounded repeat of something that can match nothing adds nothing to
-            // the inner pattern, and is the classic catastrophic-backtracking shape. A
-            // DFA shrugs it off, but a target using its own engine would not.
+            // The classic catastrophic-backtracking shape, and it adds nothing to the
+            // inner pattern. A DFA shrugs it off; a target using its own engine may not.
             if rep.max.is_none() && rep.sub.properties().minimum_len() == Some(0) {
                 return Err(err(
                     span,

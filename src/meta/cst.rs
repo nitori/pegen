@@ -1,27 +1,23 @@
 //! Surface syntax tree for grammar files — the grammar exactly as written.
 //!
-//! This mirrors CPython's `Tools/peg_generator/pegen/metagrammar.gram` node-for-node, so
-//! that milestone 8 (self-hosting) can replace the hand-written parser with a generated
-//! one without disturbing anything downstream.
-//!
-//! Nothing here is desugared; `(a | b)*` is still nested. Flattening happens in
-//! [`crate::ir::desugar`].
+//! Mirrors CPython's `Tools/peg_generator/pegen/metagrammar.gram` node-for-node, so that
+//! self-hosting can swap in a generated parser without disturbing anything downstream.
+//! Nothing here is desugared; `(a | b)*` is still nested.
 
 use crate::diag::Span;
 use crate::meta::token::Token;
 
 #[derive(Clone, Debug)]
 pub struct Grammar {
-    /// The grammar file itself. Every span here is a byte range into this, which is what
-    /// lets a later stage quote the source rather than reconstruct it.
+    /// Every span here is a byte range into this, which lets a later stage quote the
+    /// source rather than reconstruct it.
     pub source: String,
     pub metas: Vec<Meta>,
-    /// Contents of the `tokens { … }` block. Empty when the grammar declares none, in
-    /// which case the backend falls back to its built-in token set.
+    /// Empty when the grammar declares no `tokens { … }` block, which selects the
+    /// built-in token set.
     pub tokens: Vec<TokenDef>,
-    /// Contents of the `ast { … }` block. Empty when the grammar declares none, which
-    /// is also what makes action checking opt-in: with no declared AST there is nothing
-    /// to check an action against, and actions stay opaque text.
+    /// Empty when the grammar declares no `ast { … }` block, which is what makes action
+    /// checking opt-in.
     pub ast: Vec<AstDecl>,
     pub rules: Vec<Rule>,
     pub span: Span,
@@ -164,12 +160,9 @@ pub struct Annotation {
     pub span: Span,
 }
 
-/// A `{ ... }` action.
-///
-/// `text` is the raw source slice between the braces, which preserves formatting exactly.
-/// `expr` is the same thing parsed as the action DSL, and is filled in only when the
-/// grammar declares an `ast { … }` block — a grammar without one may write anything here,
-/// including host-language code.
+/// A `{ ... }` action. `expr` is filled in only when the grammar declares an
+/// `ast { … }` block; without one an action may hold anything, host-language code
+/// included.
 #[derive(Clone, Debug)]
 pub struct Action {
     pub text: String,

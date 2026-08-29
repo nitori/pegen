@@ -1,13 +1,9 @@
 //! What every rule produces, and what each declared type is called in the target.
 //!
-//! Both halves were duplicated per backend before milestone 6, and the duplication was
-//! not benign: the *questions* are target-independent — that `Value*` is a list of
-//! `Value`, that `expr` and `Expr` would collide once camel-cased — and two copies of an
-//! answer are two chances to drift. What genuinely varies is the spelling, and that is
-//! [`Naming`]'s job.
-//!
-//! [`crate::backend::schema::RuleTypes`] does the harder half: the fixpoint that types
-//! the synthetic rules the desugarer invented.
+//! Shared because the questions are target-independent — that `Value*` is a list of
+//! `Value`, that `expr` and `Expr` collide once camel-cased. Only the spelling varies,
+//! and that is [`Naming`]'s job. The fixpoint typing the desugarer's synthetic rules is
+//! in [`crate::backend::schema::RuleTypes`].
 
 use std::collections::HashMap;
 
@@ -55,12 +51,11 @@ impl<'a> Types<'a> {
         schema::shape(self.schema.decl(decl).expect("declared types are indexed"))
     }
 
-    /// The target's name for a declared type, e.g. `expr` → `Expr`.
+    /// e.g. `expr` → `Expr`.
     pub fn name(&self, decl: &str) -> &str {
         self.names.get(decl).expect("declared types are indexed")
     }
 
-    /// The arena slot holding a declared type's nodes: its name, lower-cased, escaped.
     pub fn arena(&self, decl: &str, span: Span, b: &impl Naming) -> Result<String> {
         b.ident(&decl.to_lowercase(), "type", span)
     }
@@ -69,16 +64,13 @@ impl<'a> Types<'a> {
         self.rules.of(rule)
     }
 
-    /// What one item binds, once every rule's type is settled.
     pub fn item(&self, kind: &ItemKind) -> Ty {
         self.rules.item(kind)
     }
 }
 
-/// Reject names the target cannot spell, and arena slots two types would share.
-///
-/// Up front, before anything is emitted, so a grammar that cannot work in this target
-/// says so once rather than producing a file that will not compile.
+/// Run before anything is emitted, so a grammar this target cannot spell says so once
+/// rather than producing a file that will not compile.
 pub fn check_names(types: &Types, b: &impl Naming) -> Result<()> {
     let mut seen: HashMap<String, &str> = HashMap::new();
     for decl in &types.schema.decls {

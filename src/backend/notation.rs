@@ -1,8 +1,7 @@
 //! Rendering a rule back as grammar notation, for the comments generated code carries.
 //!
-//! Target-independent: the output is the grammar's own syntax, not any target's, so
-//! every backend wants the same string. A reader comparing generated code against the
-//! grammar should not have to chase a `_loop0_N` to find out what it was.
+//! A reader comparing generated code against the grammar should not have to chase a
+//! `_loop0_N` to find out what it was.
 
 use crate::ir::{Alt, Ir, Item, ItemKind, Rule, RuleKind};
 
@@ -15,12 +14,9 @@ impl<'a> Notation<'a> {
         Notation { ir }
     }
 
-    /// A short rendering of an alternative, for the comment above its code.
-    ///
-    /// A declared alternative is **quoted from the grammar file**, because that is the
-    /// one rendering guaranteed to match what the author wrote. Reconstructing it from
-    /// the desugared items cannot: `[args]` and `args?` are the same thing by the time a
-    /// backend sees them, so the brackets are already gone.
+    /// A declared alternative is quoted from the grammar file, the only rendering
+    /// guaranteed to match what the author wrote: by the time a backend sees the items,
+    /// `[args]` and `args?` are the same thing.
     pub fn alt(&self, rule: &Rule, alt: &Alt) -> String {
         if rule.kind == RuleKind::Declared
             && let Some(text) = self.quote(alt)

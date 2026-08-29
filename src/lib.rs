@@ -5,7 +5,7 @@
 //! backtracking, memoisation, and seed-and-grow left recursion. The notation follows
 //! PEP 617 / CPython's `Grammar/python.gram`.
 //!
-//! See `PLAN.md` for the design and milestones.
+//! See `PLAN.md` for the design.
 //!
 //! ```text
 //! grammar file ──► meta::lexer ──► meta::parser ──► meta::cst ──► ir::desugar ──► ir::Ir
@@ -23,9 +23,6 @@
 //!                                              │                                    │
 //!                                      generated parser + runtime           generated parser + runtime
 //! ```
-//!
-//! The line between the driver and a backend is the subject of `PLAN.md` §8, and
-//! [`backend::target`] states it: the driver decides, a backend spells.
 
 pub mod ast;
 pub mod backend;
@@ -42,8 +39,8 @@ pub use ir::Ir;
 pub fn compile(source: &str) -> Result<Ir> {
     let cst = meta::parse(source)?;
 
-    // Both the action DSL and the checking of it are opt-in: a grammar with no
-    // `ast { … }` block has nothing to check against, and its actions stay opaque text.
+    // Opt-in: with no `ast { … }` block there is nothing to check against, and the
+    // actions stay opaque text.
     let schema = match cst.ast.is_empty() {
         true => None,
         false => {
@@ -59,13 +56,11 @@ pub fn compile(source: &str) -> Result<Ir> {
     Ok(ir)
 }
 
-/// Compile a grammar file and generate a Rust parser for it.
 pub fn generate_rust(source: &str, opts: &backend::rust::Options) -> Result<String> {
     let ir = compile(source)?;
     backend::rust::generate(&ir, opts)
 }
 
-/// Compile a grammar file and generate a Python parser for it.
 pub fn generate_python(source: &str, opts: &backend::python::Options) -> Result<String> {
     let ir = compile(source)?;
     backend::python::generate(&ir, opts)

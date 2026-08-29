@@ -4,15 +4,9 @@
 //! Rust the oracle: every other backend is diffed against it, so a divergence is not
 //! "a bug somewhere" but "a bug in that backend".
 //!
-//! Both halves of the generator are covered here, and the second half is the one that
-//! matters. `expr.peg` declares no `ast { … }` block, so it exercises the generic-tree
-//! path and nothing else — which for a long time was all this harness compared, leaving
-//! the action DSL, the arena and the typed emission (milestone 4, the core bet) never
-//! crossing a backend boundary at all. The other three grammars close that: they are
-//! diffed on the canonical dump of their *typed* AST, whose format is fixed once in
-//! `src/backend/dump.rs` so that neither backend can quietly invent its own.
-//!
-//! What each grammar is here for:
+//! The typed grammars are diffed on the canonical dump of their AST, whose format is
+//! fixed in `src/backend/dump.rs` so that neither backend can invent its own — a harness
+//! reporting a formatting difference as a parsing one would be worse than none.
 //!
 //! | Grammar | Path | Reaches |
 //! |---|---|---|
@@ -21,9 +15,8 @@
 //! | `json.peg` | typed | nested lists, a product type, `&&`, string escapes |
 //! | `actions.peg` | typed | `??`, `flatten`, `~`, the empty list, token fields |
 //!
-//! The Python parsers are generated fresh each run rather than checked in. They are not
-//! the reviewable artifact the Rust ones are — nothing here reads them — and
-//! regenerating costs milliseconds.
+//! The Python parsers are generated fresh each run rather than checked in: nothing here
+//! reads them, so they are not the reviewable artifact the Rust ones are.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

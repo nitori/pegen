@@ -152,8 +152,7 @@ fn identical_groups_share_one_rule() {
 
 #[test]
 fn dedup_is_conservative_about_binding_names_and_actions() {
-    // Alpha-equivalent, but proving that needs a parsed action DSL (milestone 4).
-    // Under-merging costs a rule; over-merging would miscompile.
+    // Alpha-equivalent, but under-merging costs a rule where over-merging miscompiles.
     let ir = ir("start: a b\na: (',' c=NAME { c })\nb: (',' z=NAME { z })\n");
     assert_eq!(of_kind(&ir, RuleKind::Tmp).len(), 2, "{}", ir.dump());
 }
@@ -245,12 +244,9 @@ fn json_desugars_to_the_expected_shape() {
     assert!(matches!(&object.alts[0].items[0].kind, ItemKind::Keyword(k) if k == "{"));
 }
 
-/// Stress test against the most demanding PEG grammar in existence.
-///
-/// This is not the primary target for the early milestones — the small grammars above
-/// are — but it is the one that proves the desugaring is right. The synthetic rule counts
-/// are compared against CPython's generated `Parser/parser.c`, which emits 459 rule
-/// functions from the same 279 declared rules.
+/// Stress test against the most demanding PEG grammar in existence. The synthetic rule
+/// counts are compared against CPython's generated `Parser/parser.c`, which emits 459
+/// rule functions from the same 279 declared rules.
 #[test]
 fn python_grammar_desugars_to_cpython_counts() {
     let src = include_str!("fixtures/python.gram");

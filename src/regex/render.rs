@@ -1,16 +1,12 @@
 //! Render a parsed pattern back to source, for targets that have a regex engine.
 //!
-//! A backend that emits pattern *text* must not simply pass the author's pattern
-//! through. `\w` means one thing to the `regex` crate and Python's `re` (Unicode) and
-//! another to JavaScript (ASCII), and `\p{Greek}` is not syntax Python accepts at all.
-//! Handing the source over unchanged would make a grammar mean different things in
-//! different targets — silently.
+//! Never the author's text: `\w` is Unicode to `re` and ASCII to JavaScript, and
+//! `\p{Greek}` is not syntax Python accepts at all, so passing it through would make a
+//! grammar silently mean different things per target.
 //!
-//! So render from the [`Hir`] instead, where every class is already an explicit list of
-//! ranges and every flag has been folded in. What comes out uses only the constructs
-//! every engine agrees on: literals, `[…]` ranges, `(?:…)`, `|`, and the greedy
-//! quantifiers. It carries **no flags**: `i` has become case-folded ranges, `s` a wider
-//! class for `.`, and `x` was resolved when the pattern was parsed.
+//! Rendering from the [`Hir`] instead yields only constructs every engine agrees on —
+//! literals, `[…]` ranges, `(?:…)`, `|`, greedy quantifiers — and no flags at all, `i`
+//! having become case-folded ranges and `s` a wider class for `.`.
 
 use regex_syntax::hir::{self, Class, Hir, HirKind, Repetition};
 
@@ -64,9 +60,7 @@ fn atom(h: &Hir) -> String {
 
         HirKind::Class(class) => render_class(class),
 
-        // Capturing is never meaningful here — a token pattern yields one match, not
-        // groups. The group itself is only needed where the contents would not already
-        // be one atom, which is exactly what `atom` decides.
+        // Never capturing: a token pattern yields one match, not groups.
         HirKind::Capture(c) => atom(&c.sub),
 
         HirKind::Concat(_) | HirKind::Alternation(_) | HirKind::Repetition(_) => {
@@ -118,17 +112,15 @@ fn render_class(class: &Class) -> String {
 
     let positive = format!("[{}]", ranges_body(&ranges));
 
-    // A class that excludes a few characters covers nearly all of Unicode, so listing
-    // what it *contains* runs to the top of the code point space. Negating is the same
-    // set in every engine, and it is what the author wrote in the first place.
+    // Listing what such a class contains would run to the top of the code point space,
+    // and the negated form is the same set in every engine.
     if let Class::Unicode(u) = class {
         let mut complement = u.clone();
         complement.negate();
         let inverted: Vec<(char, char)> =
             complement.iter().map(|r| (r.start(), r.end())).collect();
-        // A class that excludes nothing has an empty complement, and `[^]` is not a
-        // class at all — it is a syntax error in Python and "any character" in
-        // JavaScript. The positive form says the same thing everywhere.
+        // `[^]` is a syntax error in Python and "any character" in JavaScript; the
+        // positive form says the same thing everywhere.
         if !inverted.is_empty() {
             let negated = format!("[^{}]", ranges_body(&inverted));
             if negated.len() < positive.len() {
@@ -149,13 +141,9 @@ fn ranges_body(ranges: &[(char, char)]) -> String {
         .collect()
 }
 
-/// One character, safe to drop into a pattern.
-///
-/// ASCII punctuation is backslash-escaped whether or not it is meta in this position:
-/// every engine accepts an escaped punctuation character, so there is no need to track
-/// which ones matter where. Control characters become `\xXX`, and everything else is
-/// emitted as itself — a literal `é` is more portable than an escape, since engines
-/// disagree about `\u` versus `\u{…}`.
+/// ASCII punctuation is escaped whether or not it is meta here, since every engine
+/// accepts an escaped one and that saves tracking which matter where. Non-ASCII is
+/// emitted as itself, engines disagreeing about `\u` versus `\u{…}`.
 fn escape(c: char, in_class: bool) -> String {
     let _ = in_class;
     match c {

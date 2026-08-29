@@ -1,7 +1,4 @@
 //! CLI for the generator.
-//!
-//! Milestone 1 has no backend yet, so the commands are limited to inspecting the front
-//! end: check a grammar, or dump the CST or the desugared IR.
 
 use std::process::ExitCode;
 

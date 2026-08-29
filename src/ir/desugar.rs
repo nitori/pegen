@@ -53,7 +53,6 @@ pub fn desugar(grammar: &cst::Grammar) -> Result<Ir> {
             alts,
             span: rule.span,
             memo,
-            // Reserved for milestone 9.
             second_pass_only: rule.flags.iter().any(|f| f == "error"),
             left_recursive: false,
             left_recursive_indirect: false,
@@ -106,23 +105,16 @@ struct Desugar<'a> {
 }
 
 impl<'a> Desugar<'a> {
-    /// Create a synthetic rule and return its id, reusing an existing one when an
-    /// identical rule has already been built.
+    /// Deduplicating roughly halves the emitted rule functions: `python.gram` mentions
+    /// `[',']` fifteen times and all fifteen should share one rule.
     ///
-    /// Deduplication is not an optimisation detail — it is what CPython does, and it
-    /// roughly halves the number of emitted rule functions. `python.gram` mentions
-    /// `[',']` fifteen times; all fifteen should share one rule.
+    /// The key includes binding names and action text, so alpha-equivalent bodies are
+    /// not merged — 5 extra rules out of 92 over `python.gram`. Under-merging wastes a
+    /// function where over-merging would silently miscompile, so this is the correct
+    /// direction to be wrong in.
     ///
-    /// The key includes binding names and action text, which makes this *conservative*:
-    /// `(',' c=expression { c })` and `(',' z=expression { z })` are alpha-equivalent but
-    /// are not merged. Over `python.gram` that costs 5 extra rules out of 92 — the exact
-    /// difference against CPython's 87. Merging them would require proving two action
-    /// bodies equivalent under renaming, and two actions that differ are not the same.
-    /// Under-merging wastes a function; over-merging would silently miscompile, so the
-    /// conservative direction is the correct one to be wrong in.
-    ///
-    /// Called bottom-up, so an inner rule always receives a lower number than the outer
-    /// rule referring to it — matching CPython, where `_gather_4` refers to `_loop0_3`.
+    /// Must be called bottom-up, so an inner rule is numbered below the outer rule
+    /// referring to it, as in CPython's `_gather_4` referring to `_loop0_3`.
     fn add_synth(
         &mut self,
         kind: RuleKind,
@@ -154,9 +146,8 @@ impl<'a> Desugar<'a> {
         id
     }
 
-    /// A group or optional wrapping exactly one unnamed, action-less item needs no rule
-    /// of its own — `[',']` is just an optional token. Returns the inner item's kind
-    /// when the collapse applies.
+    /// A group or optional wrapping one unnamed, action-less item needs no rule of its
+    /// own: `[',']` is just an optional token.
     fn collapse(&mut self, alts: &'a [cst::Alt]) -> Result<Option<ItemKind>> {
         let [alt] = alts else { return Ok(None) };
         let [item] = alt.items.as_slice() else { return Ok(None) };
@@ -280,9 +271,8 @@ impl<'a> Desugar<'a> {
                 if let Some(id) = self.by_name.get(name.as_str()) {
                     ItemKind::Rule(*id)
                 } else if is_token_name(name) {
-                    // All-upper-case names that are not rules are token references.
-                    // Which tokens exist is not knowable until milestone 3, so this is
-                    // accepted without further checking.
+                    // Accepted unchecked: which token types exist is settled by the
+                    // backend's table, not here.
                     ItemKind::Token(name.clone())
                 } else {
                     return Err(Diagnostic::new(
@@ -307,12 +297,8 @@ impl<'a> Desugar<'a> {
     }
 }
 
-/// A canonical string identifying a synthetic rule's structure, for deduplication.
-///
-/// Rule references are keyed by numeric id rather than name. Because synthetic rules are
-/// built bottom-up and deduplicated as they are built, any inner rule referenced here has
-/// already been canonicalised — so structurally identical bodies always produce identical
-/// keys.
+/// Keying rule references by id rather than name is sound only because synthetic rules
+/// are built and deduplicated bottom-up, so any inner rule is already canonical.
 fn key_for(kind: RuleKind, alts: &[Alt]) -> String {
     let mut s = format!("{kind:?}#");
     for alt in alts {

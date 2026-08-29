@@ -1,13 +1,11 @@
 //! Hand-written recursive-descent parser for grammar files.
 //!
-//! This is the bootstrap parser, and it is written to be thrown away: it mirrors
-//! `grammar/meta.peg` rule-for-rule and uses the same `mark`/`reset` discipline that
-//! generated parsers use, so milestone 8 can replace it with generated code without
-//! touching the CST or anything downstream.
+//! The bootstrap, written to be thrown away: it mirrors `grammar/meta.peg` rule-for-rule
+//! and uses the `mark`/`reset` discipline generated parsers use, so a generated
+//! replacement need not disturb the CST.
 //!
-//! It accepts the **full** PEP 617 surface — including `~`, `&&`, `s.e+`, rule flags and
-//! type annotations — even where later stages do not yet implement the semantics.
-//! Unimplemented constructs must fail at codegen, never here.
+//! It accepts the full PEP 617 surface even where later stages do not implement the
+//! semantics. Unimplemented constructs must fail at codegen, never here.
 
 use crate::diag::{Diagnostic, Result, Span};
 use crate::meta::cst::*;
@@ -262,9 +260,8 @@ impl<'a> Parser<'a> {
     /// token_def:   NAME "=" "|".regex+
     /// ```
     ///
-    /// Braces suppress layout in this lexer — the same reason action bodies can span
-    /// lines — so definitions carry no NEWLINE. They do not need one: a definition ends
-    /// where the next `NAME =` begins, which also lets a short block sit on one line.
+    /// Braces suppress layout, so definitions carry no NEWLINE: one ends where the next
+    /// `NAME =` begins, which also lets a short block sit on a single line.
     fn token_block(&mut self) -> Result<Vec<TokenDef>> {
         let open = self.bump().span; // `tokens`
         self.expect_op("{")?;
@@ -614,14 +611,9 @@ impl<'a> Parser<'a> {
         Ok(Action { text, toks, expr: None, span })
     }
 
-    /// Consume a bracketed region, returning the raw source between the delimiters and
-    /// the tokens it was made of.
-    ///
-    /// Depth is counted over *tokens*, so brackets appearing inside string literals in
-    /// an action body do not confuse the matcher. The text is taken as a source slice
-    /// rather than re-assembled from tokens, which preserves the author's formatting;
-    /// the tokens come back alongside it so the action DSL is parsed from the same
-    /// stream as everything else rather than re-lexed.
+    /// Depth is counted over *tokens*, so a bracket inside a string literal cannot
+    /// confuse the matcher. The text is a source slice, preserving the author's
+    /// formatting; the tokens come back too, so the DSL is never re-lexed.
     fn balanced(&mut self, open: &str, close: &str) -> Result<(String, Span, Vec<Token>)> {
         let open_tok = self.expect_op(open)?;
         let text_start = open_tok.span.end.offset;

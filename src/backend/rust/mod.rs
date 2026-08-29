@@ -1,16 +1,9 @@
-//! The Rust backend.
+//! The Rust backend, and the oracle every other backend is diffed against (`PLAN.md`
+//! §8), since the generator is itself Rust and easiest to debug in-process.
 //!
-//! The oracle (`PLAN.md` §8): the generator is written in Rust, so this is the target
-//! that is easiest to debug in-process, and every other backend is diffed against it.
-//!
-//! Two modes, chosen by the grammar rather than by a flag. A grammar with an
-//! `ast { … }` block gets typed nodes in a generated arena, built by its actions; one
-//! without gets a generic [`Node`](crate::runtime::Node) tree and its actions ignored,
-//! because there is nothing to build them into.
-//!
-//! The emitted shape follows the skeleton every rule function in CPython's `parser.c`
-//! has, with the C-specific noise (`goto done`, manual `realloc`, `p->error_indicator`
-//! checks) replaced by Rust equivalents:
+//! The emitted shape is the skeleton every rule function in CPython's `parser.c` has,
+//! with the C-specific noise (`goto done`, manual `realloc`, `p->error_indicator`)
+//! replaced by Rust equivalents:
 //!
 //! ```text
 //! mark = self.mark()
@@ -20,12 +13,9 @@
 //! Ok(None)
 //! ```
 //!
-//! What is *here* rather than in [`crate::backend::emit`] is only the spelling of that
-//! skeleton. Two renderings are worth naming because they are where Rust differs most
-//! from a dynamic target: failure travels in an `Option` inside a `PResult`, so a rule
-//! call needs `?` for the hard-error channel and `let Some(v) = … else` for the soft
-//! one; and there is no decorator syntax, so a memoised rule is a one-line wrapper
-//! function around a `_body` where Python writes `@memo`.
+//! Failure travels in an `Option` inside a `PResult`, so a rule call needs `?` for the
+//! hard channel and `let Some(v) = … else` for the soft one; and with no decorator
+//! syntax, a memoised rule is a wrapper function around a `_body`.
 
 pub mod action;
 pub mod types;
@@ -43,12 +33,11 @@ use crate::regex::{self, Dfa};
 use types::quote;
 
 pub struct Options {
-    /// Module path where the runtime lives, as written in the generated `use`.
+    /// As written in the generated `use`.
     pub runtime: String,
-    /// Name of the generated parser struct.
     pub parser_name: String,
-    /// Emit tracing calls. A generator flag rather than a target build flag, since
-    /// `cfg`/cargo features have no equivalent in most targets.
+    /// A generator flag rather than a target build flag: `cfg` and cargo features have
+    /// no equivalent in most targets.
     pub trace: bool,
 }
 
@@ -72,14 +61,14 @@ pub fn generate(ir: &Ir, opts: &Options) -> Result<String> {
 
 pub struct Rust<'o> {
     pub opts: &'o Options,
-    /// Whether the grammar declared an AST. Several renderings turn on it — a matcher
-    /// yields a `Token` where nodes are typed and a `Node` where they are not.
+    /// Whether the grammar declared an AST: a matcher yields a `Token` where nodes are
+    /// typed and a `Node` where they are not.
     pub typed: bool,
 }
 
 impl Rust<'_> {
-    /// The type a rule's function returns. `Node` is the untyped fallback, which the
-    /// shared driver cannot know about because it has no type to spell.
+    /// `Node` is the untyped fallback, which the driver cannot supply because it has no
+    /// type to spell.
     fn ret(&self, ret_ty: &str) -> String {
         match ret_ty.is_empty() {
             true => "Node".to_string(),
@@ -96,8 +85,8 @@ impl Rust<'_> {
 }
 
 impl Backend for Rust<'_> {
-    /// Rust has no regex engine, so every pattern is compiled to a DFA the runtime walks
-    /// (`PLAN.md` §3). The generated parser therefore has no dependencies at all.
+    /// No regex engine, so a DFA the runtime walks — which is also what leaves the
+    /// generated parser with no dependencies at all (`PLAN.md` §3).
     type Pattern = Dfa;
 
     fn compile_pattern(&self, re: &str, flags: &str, span: Span) -> Result<Dfa> {
@@ -179,8 +168,8 @@ impl {name} {{
 "
         );
 
-        // The accessors the memo decorators take as `fn` pointers. A method and a field
-        // may share a name in Rust, so each cache is reached by its own name.
+        // The `fn` pointers the memo decorators take. A method and a field may share a
+        // name in Rust, so each cache is reached by its own.
         for rule in memoised {
             let ty = self.rule_ret(rule, types);
             let m = memo_field(&self.method_name(rule));
@@ -199,8 +188,7 @@ impl {name} {{
     fn entry_point(&self, start: &RuleCtx) -> String {
         let method = &start.method;
 
-        // Typed nodes are handles into the arena, so the arena has to come back with the
-        // root — a handle on its own would mean nothing.
+        // A handle means nothing without its arena, so both come back.
         let (ret, ok) = match self.typed {
             true => ("Parsed", "Ok(Parsed { ast: p.ast, root })"),
             false => ("Node", "Ok(root)"),
@@ -228,11 +216,8 @@ impl {name} {{
         "}\n".to_string()
     }
 
-    /// The token tables, emitted last.
-    ///
-    /// Rust does not care where a `const` sits, and a reader opening the file wants the
-    /// parser, not a wall of transition ranges. A target with declare-before-use rules
-    /// would have to emit these first.
+    /// Emitted last: a `const` can sit anywhere, and a reader opening the file wants the
+    /// parser rather than a wall of transition ranges.
     fn token_tables(&self, t: &Tokens<Dfa>, literals: &[&str]) -> String {
         let literals = literals.iter().map(|l| quote(l)).collect::<Vec<_>>().join(", ");
         let token_names = t.names.iter().map(|n| quote(n)).collect::<Vec<_>>().join(", ");
@@ -287,8 +272,6 @@ const SKIP_PATTERNS: &[rt::Dfa] = &[{skip_patterns}];
         let (method, name, cache) = (&cx.method, &cx.rule.name, &cx.memo_field);
         let ret = self.ret(&cx.ret_ty);
 
-        // Left-recursive rules need the memo cache to hold the seed, so they get one
-        // whether or not the grammar asked for `(memo)`.
         let decorator = match (cx.left_rec, cx.memo) {
             (true, _) => Some(format!(
                 "rt::memo_left_rec(_p, Self::{cache}, Self::{method}_body)"
@@ -297,9 +280,8 @@ const SKIP_PATTERNS: &[rt::Dfa] = &[{skip_patterns}];
             (false, false) => None,
         };
 
-        // The body only needs a function of its own when something wraps it. Where that
-        // does not happen the rule is one function, and the split stays a signal that
-        // this rule is memoised.
+        // Split only when something wraps the body, so the split itself stays a signal
+        // that this rule is memoised or traced.
         let mut out = String::new();
         let body_fn = match cx.wrapped() {
             false => method.clone(),
@@ -329,7 +311,7 @@ const SKIP_PATTERNS: &[rt::Dfa] = &[{skip_patterns}];
         "    }\n".to_string()
     }
 
-    /// One deeper than an alternative's, because the loop's own block wraps it.
+    /// One deeper than an alternative's: the loop's own block wraps it.
     fn loop_indent(&self) -> usize {
         4
     }
@@ -338,9 +320,8 @@ const SKIP_PATTERNS: &[rt::Dfa] = &[{skip_patterns}];
 
     fn alts_open(&self, has_cut: bool) -> String {
         let mut out = String::from("        let _mark = self.s.mark();\n");
-        // `~` commits to an alternative: if the rest of it fails, the *rule* fails
-        // rather than falling through to the next alternative. One flag serves them all,
-        // because a cut alternative returns before the next one is reached.
+        // One flag serves every alternative, because a cut alternative returns before
+        // the next one is reached.
         if has_cut {
             out.push_str("        let mut _cut = false;\n");
         }
@@ -352,8 +333,7 @@ const SKIP_PATTERNS: &[rt::Dfa] = &[{skip_patterns}];
     }
 
     fn alt_return(&self, _i: usize, value: &str) -> String {
-        // Every node built by this alternative shares its span: from the token the
-        // alternative started on to the last one it consumed.
+        // One span for every node this alternative builds: its first token to its last.
         format!(
             "            let _span = self.s.span_from(_mark);\n            return Ok(Some({value}));\n"
         )
@@ -368,9 +348,8 @@ const SKIP_PATTERNS: &[rt::Dfa] = &[{skip_patterns}];
 
     fn alt_close(&self, _i: usize, has_cut: bool) -> String {
         let mut out = String::from("        }\n        self.s.reset(_mark);\n");
-        // Only after an alternative that could have set the flag. Anywhere else it is
-        // provably false: a cut alternative returns at its own guard, so control never
-        // carries a set flag into the next one.
+        // Anywhere else the flag is provably false: a cut alternative returns at its own
+        // guard, so control never carries a set flag into the next one.
         if has_cut {
             out.push_str("        if _cut { return Ok(None); }\n");
         }
@@ -482,8 +461,8 @@ const SKIP_PATTERNS: &[rt::Dfa] = &[{skip_patterns}];
     }
 
     fn matcher(&self, m: &Matcher) -> String {
-        // The token matchers all yield a `Token`. Typed code wants exactly that; generic
-        // code wants it as a tree node, so it is wrapped here rather than at every use.
+        // Token matchers yield a `Token`, which generic code wants as a tree node —
+        // wrapped here rather than at every use.
         let tok = |expr: String| match self.typed {
             true => expr,
             false => format!("{expr}.map(Node::Token)"),
@@ -505,13 +484,11 @@ const SKIP_PATTERNS: &[rt::Dfa] = &[{skip_patterns}];
     }
 }
 
-/// Assemble the children vector from the bound variables.
 fn build_children(children: &Children) -> String {
     let pad = "            ";
     match children {
-        // Splicing the loop's children in place of the node itself turns a nested pair
-        // into a flat list, which is what the grammar author wrote and what makes the
-        // tree readable.
+        // Splicing the loop's children in place of the node flattens the nested pair
+        // into the list the grammar author actually wrote.
         Children::Gather { first, rest } => format!(
             "{pad}let mut _children: Vec<Node> = vec![{first}];\n\
              {pad}if let Node::Rule {{ children, .. }} = {rest} {{\n\
@@ -535,7 +512,6 @@ fn build_children(children: &Children) -> String {
     }
 }
 
-/// Render one automaton as a `const` table.
 fn dfa_const(i: usize, dfa: &Dfa) -> String {
     let mut out = format!("const DFA_{i}: &[rt::DfaState] = &[\n");
     for st in &dfa.states {

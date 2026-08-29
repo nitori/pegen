@@ -1,27 +1,19 @@
-//! Runtime support for generated Rust parsers.
+//! Runtime support for generated Rust parsers — the hand-written half of the backend
+//! (`PLAN.md` §8).
 //!
-//! This is the hand-written half of the Rust backend (see `PLAN.md` §8): generated code
-//! is fat and target-specific, while this stays thin and is written once. Keeping it
-//! small is what makes adding a target cheap, so anything that starts accumulating here
-//! should probably be emitted into generated code instead.
+//! Keeping it thin is what makes adding a target cheap, so anything that starts
+//! accumulating here probably belongs in generated code instead.
 //!
-//! Scope so far: a generic [`Node`] tree for grammars that declare no AST, the memo
-//! decorators, spans, and a table-driven tokeniser that interprets the token definitions
-//! the grammar declares.
-//!
-//! Nothing here knows what a rule returns. A grammar with an `ast { … }` block gets typed
-//! nodes in a generated arena; one without gets [`Node`]. Both are just `T` to the
-//! decorators below.
+//! Nothing here knows what a rule returns: typed arena nodes and [`Node`] are both just
+//! `T` to the decorators below.
 
 use std::collections::HashMap;
 use std::fmt;
 
 // ---- spans ------------------------------------------------------------------
 
-/// A byte range of the source.
-///
 /// Attached to every AST node automatically, from the first and last token an
-/// alternative consumed. `PLAN.md` §4: spans are never written by hand.
+/// alternative consumed; never written by hand (`PLAN.md` §4).
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub struct Span {
     pub start: usize,
@@ -57,11 +49,8 @@ pub struct Token {
 }
 
 impl Token {
-    /// What `t.value` yields in an action, as opposed to `t.text`.
-    ///
-    /// The two are the same today because no token type cooks its match — a quoted
-    /// string arrives with its quotes. `value` exists as the place that cooking will
-    /// go, so grammars that mean "the value" can already say so.
+    /// Identical to `text` while no token type cooks its match — a quoted string arrives
+    /// with its quotes. This is where that cooking would go.
     pub fn value(&self) -> &str {
         &self.text
     }
@@ -79,14 +68,11 @@ impl fmt::Debug for Token {
 
 // ---- parse tree -------------------------------------------------------------
 
-/// A generic parse tree, for a grammar that declares no `ast { … }` block.
+/// A generic parse tree, for a grammar that declares no `ast { … }` block: with nothing
+/// declared, every rule produces the same shape and actions are ignored.
 ///
-/// With nothing declared there is nothing to build, so every rule produces the same
-/// shape and actions are ignored. A grammar that does declare an AST gets typed nodes in
-/// a generated arena instead, and never sees this type.
-///
-/// Note the cost this shape carries and the arena does not: the memo deep-clones the
-/// tree on every put *and* get, which makes seed-and-grow quadratic (`PLAN.md` §5).
+/// Carries a cost the arena does not: the memo deep-clones the tree on every put *and*
+/// get, which makes seed-and-grow quadratic (`PLAN.md` §5).
 #[derive(Clone, PartialEq, Eq)]
 pub enum Node {
     Rule { name: &'static str, children: Vec<Node> },
@@ -124,12 +110,10 @@ impl fmt::Debug for Node {
 
 // ---- dumping a typed tree ---------------------------------------------------
 //
-// A grammar with an `ast { … }` block gets a generated `Ast::dump_*` per declared type;
-// these are the leaves those routines bottom out in. They live here, not in generated
-// code, for the reason everything else in this file does: escaping is agreed once per
-// target rather than once per grammar. The counterparts in `runtime/python` produce
-// character-for-character the same text, which is what the differential harness rests
-// on — see `src/backend/dump.rs` for the format.
+// The leaves the generated `Ast::dump_*` routines bottom out in. Here rather than in
+// generated code so that escaping is agreed once per target rather than once per
+// grammar; the counterparts in `runtime/python` must produce identical text. Format in
+// `src/backend/dump.rs`.
 
 /// A string, quoted and escaped.
 pub fn dump_str(s: &str) -> String {
@@ -176,14 +160,9 @@ pub fn dump_token(t: &Token) -> String {
 
 // ---- errors -----------------------------------------------------------------
 
-/// A hard failure: the parse cannot continue.
-///
-/// Distinct from `Ok(None)`, which means "this alternative did not match, backtrack and
-/// try the next". Generated parsers return `Result<Option<Node>, ParseError>` so that `?`
-/// propagates hard failures automatically — CPython needs an explicit
-/// `if (p->error_indicator)` check at the top of every alternative because C cannot.
-///
-/// Raised by forced items (`&&e`), and later by milestone 9's diagnostics.
+/// A hard failure, distinct from `Ok(None)` — "this alternative did not match, try the
+/// next". The nested `Result<Option<_>, _>` is what lets `?` propagate one automatically,
+/// where CPython needs an `if (p->error_indicator)` at the top of every alternative.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParseError {
     pub msg: String,
@@ -204,12 +183,9 @@ pub type PResult<T> = Result<Option<T>, ParseError>;
 
 /// One rule's memo cache: `position → (end position, result)`.
 ///
-/// One map per memoised rule, held by the generated parser rather than here, because the
-/// result type differs per rule. Keying by position within a rule rather than the other
-/// way round is deliberate: position-first would need one map per token, nearly all
-/// holding an entry or two, and an empty `HashMap` still costs 48 bytes — a million tiny
-/// tables instead of a handful of large ones. A rule that is not memoised has no map at
-/// all, so a grammar that memoises nothing allocates nothing.
+/// Rule-first rather than position-first, which would need one map per token, nearly all
+/// holding an entry or two — and an empty `HashMap` still costs 48 bytes. A rule that is
+/// not memoised has no map at all.
 pub type MemoCache<T> = HashMap<usize, (usize, Option<T>)>;
 
 // ---- parser state -----------------------------------------------------------
@@ -240,10 +216,8 @@ impl ParserState {
         &self.tokens[self.pos.min(self.tokens.len() - 1)]
     }
 
-    /// The source range spanned by everything consumed since `mark`.
-    ///
-    /// This is where a node's span comes from: the alternative's own start mark and the
-    /// cursor at the point it succeeded, so no grammar ever writes one.
+    /// Where every node's span comes from: the alternative's start mark and the cursor
+    /// at the point it succeeded, so no grammar ever writes one.
     pub fn span_from(&self, mark: usize) -> Span {
         let last = self.tokens.len() - 1;
         let start = self.tokens[mark.min(last)].start;
@@ -322,22 +296,16 @@ impl ParserState {
 // ---- rule decorators --------------------------------------------------------
 
 /// Implemented by every generated parser, so the decorators below can reach the cursor.
-///
-/// This is the first shard of the backend trait (`PLAN.md` §8), derived from one real
-/// target rather than guessed.
 pub trait HasState {
     fn state(&self) -> &ParserState;
     fn state_mut(&mut self) -> &mut ParserState;
 }
 
-/// Blog-series `@memoize`, as a function taking the undecorated body.
+/// Blog-series `@memoize`, as a function taking the undecorated body — no macro needed,
+/// since the raw rule is an ordinary `fn` pointer.
 ///
-/// A decorator needs no macro here: the raw rule is an ordinary `fn` pointer, so the
-/// wrapper is one generated line and the loop below is written once for all rules.
-///
-/// `cache` is a second `fn` pointer, reaching the one field that holds this rule's
-/// results. It has to be passed in rather than looked up by rule id, because each rule's
-/// results have that rule's own type — which is exactly what declaring the AST bought.
+/// `cache` must be passed in rather than looked up by rule id, because each rule's
+/// results have that rule's own type.
 pub fn memo<P: HasState, T: Clone>(
     p: &mut P,
     cache: fn(&mut P) -> &mut MemoCache<T>,
@@ -406,10 +374,8 @@ pub fn traced<P: HasState, T>(
 
 // ---- tokeniser --------------------------------------------------------------
 
-/// Everything the generator knows about a grammar's tokens, emitted as data.
-///
-/// This is Axis A of `PLAN.md` §3: the token definitions live in the grammar file, and
-/// the runtime only interprets a table. Nothing here is language-specific.
+/// Everything the generator knows about a grammar's tokens, emitted as data — Axis A of
+/// `PLAN.md` §3, so nothing here is language-specific.
 pub struct TokenTable {
     /// Token type names. A `TokenKind::Type(i)` indexes this.
     pub names: &'static [&'static str],
@@ -421,10 +387,8 @@ pub struct TokenTable {
     pub literals: &'static [&'static str],
 }
 
-/// A compiled token pattern. `states[0]` is the start state.
-///
-/// The generator does the regex work and emits this; the runtime never parses a pattern,
-/// which is what makes the token definitions portable data rather than a dependency.
+/// A compiled token pattern, `states[0]` being the start. The runtime never parses a
+/// pattern, which is what makes token definitions portable data rather than a dependency.
 pub struct Dfa {
     pub states: &'static [DfaState],
 }

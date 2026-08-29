@@ -1,8 +1,7 @@
 //! What every rule produces, and what shape each declared type has.
 //!
-//! Target-independent, and shared by every backend. Which Rust type a `Value*` becomes
-//! is the backend's business; *that* it is a list of `Value` is the grammar's, and
-//! working it out twice would only let the two answers drift apart.
+//! Which Rust type a `Value*` becomes is the backend's business; *that* it is a list of
+//! `Value` is the grammar's, and answering it twice would let the answers drift.
 
 use std::collections::HashMap;
 
@@ -14,8 +13,7 @@ use crate::ir::{Alt, Ir, Item, ItemKind, Rule, RuleKind};
 /// How a declared type is built, which decides what a backend emits for it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Shape {
-    /// Every variant is field-less, so the type is an enumeration and its values need
-    /// no storage of their own.
+    /// Every variant is field-less, so its values need no storage of their own.
     Value,
     /// One variant, named after the type: its fields are always present.
     Product,
@@ -56,9 +54,8 @@ impl RuleTypes {
             known[rule.id.0] = Some(schema.resolve_annotation(text, rule.span)?);
         }
 
-        // Each pass settles the synthetic rules whose dependencies are now known. They
-        // form a DAG — the desugarer numbers them bottom-up — so this terminates; the
-        // bound is belt and braces.
+        // The synthetic rules form a DAG, since the desugarer numbers them bottom-up, so
+        // this terminates; the bound is belt and braces.
         let mut solver = Solver { schema, known };
         for _ in 0..ir.rules.len() + 1 {
             let mut progress = false;
@@ -192,9 +189,6 @@ pub fn alt_has_cut(alt: &Alt) -> bool {
 }
 
 /// `expr_context` → `ExprContext`. Already-camel names are left alone.
-///
-/// Shared because both targets so far want upper camel case for a type name; a target
-/// that does not can render its own.
 pub fn camel(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     let mut upper = true;
@@ -211,9 +205,8 @@ pub fn camel(name: &str) -> String {
     out
 }
 
-/// The items an alternative could pass through when it has no action: its bindings if it
-/// has any, otherwise its rule references. The same rule the checker applies to the
-/// surface tree, restated over flat items.
+/// Bindings if there are any, otherwise rule references — the same rule the checker
+/// applies to the surface tree, restated over flat items.
 pub fn passthrough(alt: &Alt) -> Vec<&Item> {
     let named: Vec<_> = alt.items.iter().filter(|i| i.name.is_some()).collect();
     if !named.is_empty() {

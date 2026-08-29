@@ -13,9 +13,8 @@ use std::fmt;
 use crate::diag::{Diagnostic, Result, Span};
 use crate::meta::cst::{self, Card};
 
-/// Field types that are not declared nodes. Deliberately few: the DSL knows how many
-/// values a field holds and which node type it holds, and leaves everything else to the
-/// backend's own vocabulary.
+/// Deliberately few: the DSL tracks cardinality and node type, and leaves everything
+/// below that to the backend's own vocabulary.
 pub const SCALARS: &[&str] = &["string", "int", "float", "bool"];
 
 #[derive(Clone, Debug)]
@@ -26,8 +25,8 @@ pub struct Decl {
 }
 
 impl Decl {
-    /// A product type — one variant, named after the type. Only these support field
-    /// access, since on a sum type the field set depends on the variant.
+    /// Only a product supports field access, since on a sum the field set depends on
+    /// which variant it is.
     pub fn as_product(&self) -> Option<&Variant> {
         match self.variants.as_slice() {
             [v] if v.name == self.name => Some(v),
@@ -82,10 +81,8 @@ impl Ty {
         Ty::Opt(Box::new(self))
     }
 
-    /// Whether a value of type `self` may be used where `want` is expected.
-    ///
-    /// `Unknown` matches anything, and a plain `T` satisfies a `T?` field — writing
-    /// `Return(value: e)` for `expr? value` is the common case, not an error.
+    /// A plain `T` satisfies a `T?` field: writing `Return(value: e)` for `expr? value`
+    /// is the common case, not an error.
     pub fn assignable_to(&self, want: &Ty) -> bool {
         match (self, want) {
             (Ty::Unknown, _) | (_, Ty::Unknown) => true,
@@ -117,8 +114,8 @@ impl fmt::Display for Ty {
 pub struct Schema {
     pub decls: Vec<Decl>,
     by_type: HashMap<String, usize>,
-    /// Variant name → its owning declaration. Variant names are unique across the whole
-    /// block, which is what lets an action write `Add` without naming its type.
+    /// Variant names are unique across the whole block, which is what lets an action
+    /// write `Add` without naming its type.
     by_variant: HashMap<String, (usize, usize)>,
 }
 

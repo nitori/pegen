@@ -1,20 +1,13 @@
-"""Runtime support for generated Python parsers.
+"""Runtime support for generated Python parsers — the hand-written half of the backend
+(`PLAN.md` §8), and the counterpart of `src/runtime/mod.rs`.
 
-The hand-written half of the Python backend (`PLAN.md` §8), and the counterpart of
-`src/runtime/mod.rs`. Same job, same shape: a token buffer with mark/reset, the memo
-decorators, spans, and a table-driven tokeniser. Keeping it thin is what makes a target
-cheap to add, so anything that starts growing here probably belongs in generated code.
+Keeping it thin is what makes a target cheap to add, so anything that starts growing here
+probably belongs in generated code.
 
-Two things differ from the Rust runtime, and both are the language talking rather than
-the design:
-
-* **A missing value is `None`, and it must be tested with `is not None`.** Truthiness
-  would be wrong: a rule built from `e*` returns `[]` on a legitimate match of zero
-  items, and `if items:` would call that a failure. The blog series' walrus ladder gets
-  away with `if (a := self.expr()):` only because its toy grammar has no such rule.
-* **The rule decorators are decorators.** `@memo` and `@memo_left_rec` wrap the method
-  where the Rust backend has to emit a wrapper function per rule, because Rust has no
-  such syntax. This is the blog series' `@memoize` in its original form.
+A missing value must be tested with `is not None`, never truthiness: a rule built from
+`e*` returns `[]` on a legitimate match of zero items, and `if items:` would call that a
+failure. The blog series' walrus ladder survives only because its toy grammar has no such
+rule.
 
 A generated parser is expected to expose `self.s` (a `ParserState`) and, if any rule is
 memoised, `self._memo` (a dict).
@@ -59,10 +52,7 @@ class Token:
 
     @property
     def value(self):
-        """What `t.value` yields in an action, as opposed to `t.text`.
-
-        The same today, because no token type cooks its match.
-        """
+        """Identical to `text` while no token type cooks its match."""
         return self.text
 
     def span(self):
@@ -75,8 +65,7 @@ class Token:
 class Node:
     """A generic parse tree node, for a grammar that declares no `ast { … }` block.
 
-    Leaves are `Token`s directly — Python needs no wrapper to hold one in a list, where
-    Rust's enum does.
+    Leaves are `Token`s directly, needing none of the wrapper Rust's enum does.
     """
 
     __slots__ = ("name", "children")
@@ -116,7 +105,7 @@ def sexp(x):
 
 
 def node_repr(self):
-    """A compact repr for a generated AST class, shared rather than emitted per class.
+    """A compact repr, shared rather than emitted per class.
 
     The span is left out: it is on every node and says nothing about the shape.
     """
@@ -126,12 +115,10 @@ def node_repr(self):
 
 # ---- dumping a typed tree ---------------------------------------------------
 #
-# A grammar with an `ast { … }` block gets a generated `Ast.dump_*` per declared type;
-# these are the leaves those routines bottom out in. They live here, not in generated
-# code, for the reason everything else in this file does: escaping is agreed once per
-# target rather than once per grammar. The counterparts in `src/runtime/mod.rs` produce
-# character-for-character the same text, which is what the differential harness rests
-# on — see `src/backend/dump.rs` for the format.
+# The leaves the generated `Ast.dump_*` routines bottom out in. Here rather than in
+# generated code so that escaping is agreed once per target rather than once per grammar;
+# the counterparts in `src/runtime/mod.rs` must produce identical text. Format in
+# `src/backend/dump.rs`.
 
 
 def dump_str(s):
@@ -257,12 +244,10 @@ class ParserState:
 
 
 def memo(func):
-    """Blog-series `@memoize`, as an actual decorator.
+    """Blog-series `@memoize`.
 
-    Python has these, so a decorated rule needs no wrapper of its own — where the Rust
-    backend emits a wrapper function per rule, this backend emits one line. The cache is
-    a single dict on the parser keyed by `(position, rule)`; per-rule maps buy nothing
-    here, since the key is a tuple either way.
+    One dict keyed by `(position, rule)`: per-rule maps buy nothing here, the key being
+    a tuple either way.
     """
 
     @functools.wraps(func)

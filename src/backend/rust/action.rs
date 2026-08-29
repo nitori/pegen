@@ -1,14 +1,10 @@
-//! How Rust spells an action-DSL expression.
+//! How Rust spells an action-DSL expression. The walk is shared
+//! ([`crate::backend::action`]); everything here is spelling.
 //!
-//! The walk itself is shared ([`crate::backend::action`]); everything here is spelling.
-//! Two of the renderings are load-bearing rather than cosmetic, and both are the borrow
-//! checker talking:
-//!
-//! * **Constructor arguments are bound to temporaries before the allocation.** An
-//!   argument that reads the arena, or allocates in it, cannot be evaluated inside the
-//!   call that borrows the arena mutably.
-//! * **A binding named once is moved, named twice is cloned.** A handle is `Copy`, so it
-//!   costs nothing either way; a `String` or a list is where it would.
+//! Two renderings are the borrow checker talking rather than taste: constructor
+//! arguments go to temporaries first, since one that reads or extends the arena cannot
+//! be evaluated inside the call that borrows it mutably; and a binding named twice is
+//! cloned.
 
 use crate::ast::Ty;
 use crate::backend::rust::Rust;
@@ -23,8 +19,8 @@ impl Actions for Rust<'_> {
         }
     }
 
-    /// Wrap a value where an optional is expected. Everything else the checker already
-    /// proved compatible, and rustc infers the rest.
+    /// Only the `T` into `T?` case: the checker proved the rest compatible and rustc
+    /// infers it.
     fn coerce(&self, code: String, from: &Ty, want: &Ty) -> String {
         match (from, want) {
             (Ty::Opt(_), _) | (Ty::Unknown, _) => code,
@@ -67,8 +63,7 @@ impl Actions for Rust<'_> {
         format!("{{ let mut _v = vec![{head}]; _v.extend({tail}); _v }}")
     }
 
-    /// `match` rather than `unwrap_or`, so the default is evaluated only when it is
-    /// needed — it may allocate a node of its own.
+    /// `match` rather than `unwrap_or`, since the default may allocate a node of its own.
     fn default(&self, opt: &str, alt: &str) -> String {
         format!("match {opt} {{ Some(_x) => _x, None => {alt} }}")
     }
@@ -100,8 +95,8 @@ impl Actions for Rust<'_> {
             return format!("{ty}::{var}");
         }
 
-        // Bind the arguments first: an argument that reads the arena, or allocates in
-        // it, must not be evaluated inside the allocating call.
+        // An argument that reads or extends the arena must not be evaluated inside the
+        // call that borrows it mutably.
         let mut lets = String::new();
         let mut names = Vec::new();
         for (i, (fname, code)) in c.fields.iter().enumerate() {
@@ -122,8 +117,7 @@ impl Actions for Rust<'_> {
         };
 
         let alloc = format!("self.ast.alloc_{}({body})", c.arena);
-        // A variant with no fields binds nothing, so the block would be an empty wrapper
-        // and rustc would rightly complain about it.
+        // With no fields the block would bind nothing, and rustc would complain.
         match c.fields.is_empty() {
             true => alloc,
             false => format!("{{ {lets}{alloc} }}"),

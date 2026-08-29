@@ -1,28 +1,17 @@
-//! The Python backend.
-//!
-//! The second target, chosen for contrast (`PLAN.md` §8): Python differs from Rust on
-//! all three axes that break naive abstractions — GC rather than ownership, `None`
-//! rather than `Option`, dynamic rather than static types. Written concretely first, so
-//! that the trait extracted at milestone 6 had two real emitters to generalise over
-//! rather than one and a guess.
-//!
-//! What that contrast actually bought, now that the trait exists: the type-spelling hook
-//! ([`crate::backend::target::Declarations::ty_text`]) has a target that returns nothing
-//! at all, the coercion hook has one with nothing to do, and the memo hook has one where
-//! a decorator does what Rust needs a wrapper function for. An interface designed from
-//! Rust alone would have baked all three in.
+//! The Python backend: the second target, chosen for contrast (`PLAN.md` §8) — GC
+//! rather than ownership, `None` rather than `Option`, dynamic rather than static types.
 //!
 //! Three things the shape of the output turns on:
 //!
-//! * **Patterns, not automata.** Python has `re`, so shipping it a DFA would be
-//!   reimplementing the standard library (§3). The pattern text is re-rendered from the
-//!   parsed form rather than copied from the grammar, so a shorthand class cannot mean
-//!   something different here.
+//! * **Patterns, not automata.** Python has `re`, so shipping it a DFA would reimplement
+//!   the standard library (§3). The pattern text is re-rendered from the parsed form
+//!   rather than copied from the grammar, so a shorthand class cannot mean something
+//!   different here.
 //! * **`is not None`, never truthiness.** A rule built from `e*` returns `[]` on a
-//!   successful match of zero items. `if items:` would call that a failure — the blog
-//!   series' walrus ladder survives only because its toy grammar has no such rule.
-//! * **`while True:` for an alternative.** Python has no labelled block, and this is the
-//!   nearest thing: `break` falls out to the reset, `return` leaves with a value.
+//!   successful match of zero items, and `if items:` would call that a failure — the
+//!   blog series' walrus ladder survives only because its toy grammar has no such rule.
+//! * **`while True:` for an alternative.** With no labelled block, this is the nearest
+//!   thing: `break` falls out to the reset, `return` leaves with a value.
 
 pub mod action;
 pub mod types;
@@ -41,11 +30,9 @@ use crate::regex;
 use action::Fresh;
 
 pub struct Options {
-    /// Module the runtime is imported from, as written in the generated `from … import`.
+    /// As written in the generated `from … import`.
     pub runtime: String,
-    /// Name of the generated parser class.
     pub parser_name: String,
-    /// Emit tracing calls.
     pub trace: bool,
 }
 
@@ -71,9 +58,8 @@ pub fn generate(ir: &Ir, opts: &Options) -> Result<String> {
 pub struct Python<'o> {
     pub opts: &'o Options,
     pub typed: bool,
-    /// Counter for the walrus targets `??` needs. On the backend rather than on one
-    /// action's compiler because the trait's renderers take `&self`, and reset per
-    /// action by [`crate::backend::target::Actions::begin_action`].
+    /// On the backend rather than on one action's compiler because the trait's renderers
+    /// take `&self`; reset by [`crate::backend::target::Actions::begin_action`].
     pub fresh: Fresh,
 }
 
@@ -92,10 +78,8 @@ impl Python<'_> {
 }
 
 impl Backend for Python<'_> {
-    /// Python has `re`, so it gets pattern source and the standard library does the
-    /// matching (`PLAN.md` §3). Rendered from the parsed pattern rather than copied from
-    /// the grammar, so a shorthand class cannot resolve differently here than in the DFA
-    /// a Rust parser would have walked.
+    /// Rendered from the parsed pattern rather than copied from the grammar, so a
+    /// shorthand class cannot resolve differently here than in a Rust parser's DFA.
     type Pattern = String;
 
     fn compile_pattern(&self, re: &str, flags: &str, span: Span) -> Result<String> {
@@ -122,20 +106,17 @@ impl Backend for Python<'_> {
         if self.typed {
             init.push_str("        self.ast = Ast()\n");
         }
-        // One dict, keyed by `(position, rule)`. A grammar that memoises nothing gets
-        // none at all.
+        // One dict, keyed by `(position, rule)`, and none at all if nothing memoises.
         if !memoised.is_empty() {
             init.push_str("        self._memo = {}\n");
         }
 
-        // Only what the emitted code names: an unused import is noise a reader has to
-        // discount, and Python has no `#[allow]` to wave it away.
+        // Only what the emitted code names: Python has no `#[allow]` to wave an unused
+        // import away.
         let mut imports = vec!["ParseError", "ParserState", "TokenTable", "tokenize"];
         match self.typed {
             true => {
                 imports.push("node_repr");
-                // The leaves the generated `dump_*` routines bottom out in — only the
-                // ones this grammar's declared fields actually reach.
                 if let Some(t) = types {
                     imports.extend(crate::backend::dump::helpers(t.schema));
                 }
@@ -154,7 +135,6 @@ impl Backend for Python<'_> {
         imports.sort_unstable();
         let imports: String = imports.iter().map(|n| format!("    {n},\n")).collect();
 
-        // `enum` only when some declared type is an enumeration.
         let stdlib = match self.needs_enum(types) {
             true => "import enum\nimport re",
             false => "import re",
@@ -249,9 +229,7 @@ TABLE = TokenTable(TOKEN_NAMES, TOKEN_PATTERNS, SKIP_PATTERNS, LITERALS)
 
     // ---- rules --------------------------------------------------------------
 
-    /// Python has decorators, so a memoised rule is one line rather than a wrapper
-    /// function around a `_body`. Trace goes outermost, to report the call the memo
-    /// would otherwise have served silently.
+    /// Trace goes outermost, to report the call the memo would otherwise serve silently.
     fn rule_open(&self, cx: &RuleCtx) -> String {
         let mut out = String::from("\n");
         if cx.trace {
@@ -266,8 +244,7 @@ TABLE = TokenTable(TOKEN_NAMES, TOKEN_PATTERNS, SKIP_PATTERNS, LITERALS)
         out
     }
 
-    /// `while True:` is one block, so an alternative's items sit at the same depth a
-    /// loop's do.
+    /// `while True:` is one block, so a loop's items sit as deep as an alternative's.
     fn loop_indent(&self) -> usize {
         3
     }
@@ -312,8 +289,8 @@ TABLE = TokenTable(TOKEN_NAMES, TOKEN_PATTERNS, SKIP_PATTERNS, LITERALS)
 
     // ---- loops --------------------------------------------------------------
 
-    /// One alternative and no cut by construction, so the items can be inlined straight
-    /// into the loop — there is nothing to fall through to.
+    /// One alternative and no cut by construction, so there is nothing to fall through
+    /// to and the items inline straight into the loop.
     fn loop_open(&self, cx: &LoopCtx) -> String {
         format!(
             "        _start = self.s.mark()\n        _items = []\n        while True:\n            _mark = self.s.mark()\n            # {}\n",
@@ -385,8 +362,7 @@ TABLE = TokenTable(TOKEN_NAMES, TOKEN_PATTERNS, SKIP_PATTERNS, LITERALS)
         format!("{}{var} = {}\n", s.pad, self.matcher(m))
     }
 
-    /// Every matcher yields a value or `None`, so there is no second channel to unwrap —
-    /// a hard failure is an exception.
+    /// No second channel to unwrap, unlike Rust: a hard failure is an exception.
     fn matcher(&self, m: &Matcher) -> String {
         match m {
             Matcher::Rule { method } => format!("self.{method}()"),
@@ -400,9 +376,7 @@ TABLE = TokenTable(TOKEN_NAMES, TOKEN_PATTERNS, SKIP_PATTERNS, LITERALS)
     }
 }
 
-/// How a step gives up.
-///
-/// A loop's items break out of the loop itself, which needs the cursor reset first; an
+/// A loop's items break out of the loop itself, so the cursor is reset first; an
 /// alternative's fall through to the reset that follows the block.
 fn fail(s: &Step) -> String {
     match s.in_loop {
@@ -411,7 +385,6 @@ fn fail(s: &Step) -> String {
     }
 }
 
-/// The children list, for a grammar with no declared AST.
 fn build_children(children: &Children) -> String {
     match children {
         Children::Gather { first, rest } => {
@@ -431,9 +404,7 @@ fn build_children(children: &Children) -> String {
     }
 }
 
-/// A Python string literal.
-///
-/// Non-ASCII goes through as itself — the file is UTF-8 and Python 3 reads it as such,
+/// Non-ASCII goes through as itself: the file is UTF-8 and Python 3 reads it as such,
 /// which keeps a rendered pattern legible.
 pub fn py_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);

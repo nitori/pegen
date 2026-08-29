@@ -1,9 +1,7 @@
 //! How Rust spells names and types, and how it declares the AST.
 //!
 //! Grammar names are ASDL-flavoured (`expr`, `unaryop`), Rust wants `Expr` and
-//! `Unaryop`, and either could collide with a keyword. What every *rule* produces is a
-//! target-independent question, answered once in [`crate::backend::schema`]; what it is
-//! *called* is this file's business.
+//! `Unaryop`, and either could collide with a keyword.
 
 use std::fmt::Write as _;
 
@@ -33,8 +31,7 @@ impl Declarations for Rust<'_> {
     fn ty_text(&self, ty: &Ty, types: &Types) -> String {
         match ty {
             Ty::Node(n) => match types.shape(n) {
-                // An enumeration's values carry nothing, so the value is the whole node
-                // and there is no handle to hold.
+                // The value is the whole node, so there is no handle to hold.
                 Shape::Value => types.name(n).to_string(),
                 _ => handle(types.name(n)),
             },
@@ -45,8 +42,7 @@ impl Declarations for Rust<'_> {
             Ty::Token => "rt::Token".into(),
             Ty::List(t) => format!("Vec<{}>", self.ty_text(t, types)),
             Ty::Opt(t) => format!("Option<{}>", self.ty_text(t, types)),
-            // Neither reaches codegen: a declared rule without an annotation is refused
-            // by `RuleTypes`, and lookahead is never bound.
+            // Unreachable: `RuleTypes` refuses an unannotated rule, lookahead never binds.
             Ty::Unknown | Ty::Unit => "()".into(),
         }
     }
@@ -85,8 +81,7 @@ pub struct {handle}(pub u32);
         );
 
         match d.shape {
-            // One variant, named after the type: its fields are always present, so they
-            // can sit directly on the struct with no discriminant to read first.
+            // Fields always present, so they sit on the struct with no discriminant.
             Shape::Product => {
                 let mut fields = String::new();
                 for f in &variants[0].fields {
@@ -211,8 +206,8 @@ pub struct Parsed {{
         for t in &plan.types {
             let (f, name) = (t.fn_name(), t.name.as_str());
 
-            // An enumeration's value is the whole node, so its dump is a free function
-            // over the value rather than a method that reads the arena.
+            // The value is the whole node, so this is a free function rather than a
+            // method that reads the arena.
             if t.shape == Shape::Value {
                 let arms: String = t
                     .variants
@@ -235,8 +230,7 @@ fn {f}(v: {name}) -> String {{
 
             let handle = handle(name);
             let body = match t.shape {
-                // A product's fields sit on the node itself, so there is nothing to
-                // match on and one arm would be one arm too many.
+                // Fields sit on the node itself, so there is nothing to match on.
                 Shape::Product => {
                     let v = &t.variants[0];
                     let reads: Vec<String> =
@@ -248,8 +242,8 @@ fn {f}(v: {name}) -> String {{
                         .variants
                         .iter()
                         .map(|v| {
-                            // The bindings a `match` on `&kind` produces are already
-                            // references, which is the shape `value` renders against.
+                            // A `match` on `&kind` binds references, which is the shape
+                            // `value` renders against.
                             let reads: Vec<String> =
                                 v.fields.iter().map(|f| f.name.clone()).collect();
                             let head = format!("            {name}Kind::{}", v.name);
@@ -280,8 +274,7 @@ fn {f}(v: {name}) -> String {{
             );
         }
 
-        // One entry point whatever the start rule produces, so that every target answers
-        // `parse(src).dump()` and the harness needs no per-grammar knowledge.
+        // So the harness can call `parse(src).dump()` with no per-grammar knowledge.
         let root = dump_value(plan, "&self.root", &plan.root, "_a");
 
         format!(
@@ -309,11 +302,8 @@ impl Parsed {{
     }
 }
 
-/// One variant's rendering: the literal chunks with each field's value between them.
-///
-/// `reads` is how each field is reached, and every one of them evaluates to a reference,
-/// which is what makes the list and optional cases below uniform: `.iter()` and a
-/// `match` on `&Option<T>` both hand back exactly that.
+/// Every `reads` entry must evaluate to a reference; that is what makes the list and
+/// optional cases uniform, since `.iter()` and a `match` on `&Option<T>` both hand one back.
 fn value(
     plan: &Plan,
     v: &dump::DumpVariant,
@@ -337,10 +327,8 @@ fn value(
     out
 }
 
-/// How one value of type `ty`, reached by the expression `code`, renders itself.
-///
-/// `arena` is the expression holding the `Ast` — `self` inside its own methods, and the
-/// field inside `Parsed::dump`, which is the one caller that is not the arena itself.
+/// `arena` is whatever holds the `Ast`: `self` inside its own methods, and the field
+/// inside `Parsed::dump`, the one caller that is not the arena itself.
 fn dump_value(plan: &Plan, code: &str, ty: &Ty, arena: &str) -> String {
     if let Some(t) = dump::fn_for(plan, ty) {
         return match t.shape {
@@ -349,17 +337,15 @@ fn dump_value(plan: &Plan, code: &str, ty: &Ty, arena: &str) -> String {
         };
     }
     if let Some(helper) = dump::scalar_helper(ty) {
-        // A `&str` and a `&Token` are passed as they are; the `Copy` scalars want the
-        // value, not the reference.
+        // `&str` and `&Token` pass as they are; the `Copy` scalars want the value.
         return match ty {
             Ty::Scalar("string") | Ty::Token => format!("rt::{helper}({code})"),
             _ => format!("rt::{helper}({})", deref(code)),
         };
     }
     match ty {
-        // `place` rather than `code`: a leading `&` would otherwise bind to the whole
-        // method chain rather than to the list, which formats the same and means
-        // something else entirely.
+        // `place`, because a leading `&` would bind to the whole method chain rather
+        // than the list — formatting the same and meaning something else.
         Ty::List(inner) => format!(
             "format!(\"[{{}}]\", {}.iter().map(|_x| {}).collect::<Vec<_>>().join(\" \"))",
             place(code),
@@ -370,12 +356,12 @@ fn dump_value(plan: &Plan, code: &str, ty: &Ty, arena: &str) -> String {
             dump_value(plan, "_x", inner, arena),
             quote(dump::NONE)
         ),
-        // Neither reaches a declared field: `Unknown` and `Unit` are not writable types.
+        // Unreachable: `Unknown` and `Unit` are not writable as field types.
         _ => format!("{}.to_string()", quote("?")),
     }
 }
 
-/// The value behind a reference, without writing `*&x` when the reference was just taken.
+/// Avoids writing `*&x` when the reference was just taken.
 fn deref(code: &str) -> String {
     match code.strip_prefix('&') {
         Some(rest) => rest.to_string(),
@@ -383,24 +369,22 @@ fn deref(code: &str) -> String {
     }
 }
 
-/// The same expression as a place to call a method on, with any `&` this module added
-/// taken back off. `(&x).iter()` and `x.iter()` mean the same thing; `&x.iter()…` does
-/// not, because the `&` reaches past the whole chain.
+/// `(&x).iter()` and `x.iter()` mean the same thing; `&x.iter()…` does not, because the
+/// `&` reaches past the whole chain.
 fn place(code: &str) -> &str {
     code.strip_prefix('&').unwrap_or(code)
 }
 
-/// The handle type for an arena-allocated declared type, e.g. `ExprRef`.
+/// e.g. `Expr` → `ExprRef`.
 pub fn handle(name: &str) -> String {
     format!("{name}Ref")
 }
 
-/// A Rust string literal.
 pub fn quote(s: &str) -> String {
     format!("{s:?}")
 }
 
-/// Rust keywords that a raw identifier cannot rescue.
+/// Keywords a raw identifier cannot rescue.
 const UNUSABLE: &[&str] = &["crate", "self", "Self", "super"];
 
 /// Every Rust keyword, so a field called `type` or `match` becomes `r#type`.
@@ -412,11 +396,8 @@ const KEYWORDS: &[&str] = &[
     "unsafe", "unsized", "use", "virtual", "where", "while", "yield", "Self",
 ];
 
-/// A name safe to emit as a Rust identifier.
-///
-/// `Python.asdl` already carries the comment *"use 'orelse' because else is a keyword in
-/// target languages"* — the problem is real and language-agnostic, and a generator that
-/// ignores it emits code that does not compile.
+/// `Python.asdl` carries the comment *"use 'orelse' because else is a keyword in target
+/// languages"*: the problem is real, and ignoring it emits code that does not compile.
 pub fn ident(name: &str, what: &str, span: Span) -> Result<String> {
     if UNUSABLE.contains(&name) {
         return Err(Diagnostic::new(

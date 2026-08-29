@@ -136,8 +136,8 @@ fn json_rejects_malformed_input() {
 
 #[test]
 fn json_lexes_negative_numbers_as_one_token() {
-    // The milestone 3 case. `NUMBER` owns its leading `-` in json.peg, so this is one
-    // token; the hand-written tokeniser it replaced always made `-` an operator.
+    // `NUMBER` owns its leading `-` in json.peg, so this is one token rather than an
+    // operator and a number.
     assert_eq!(json_text("-1.5"), "-1.5");
     assert_eq!(json_text("[-1, 2e10, -3.5e-2]"), "[-1,2e10,-3.5e-2]");
 }
@@ -569,7 +569,7 @@ fn a_non_left_recursive_grammar_is_not_flagged() {
 
 #[test]
 fn unsupported_constructs_fail_at_codegen_not_at_parse() {
-    // Milestone 1 parses the full surface; the backend is what draws the line.
+    // The front end parses the full surface; the backend is what draws the line.
     for (src, expected) in [
         ("start: INDENT 'a'\n", "unknown token type"),
         // Ungated, this would run in the normal pass and reject valid input.

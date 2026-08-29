@@ -4,9 +4,9 @@
 //! contain items, and an item is a leaf. There are no nested alternatives anywhere —
 //! `(a | b)*` has already become a reference to a synthetic rule.
 //!
-//! This is not an aesthetic choice. CPython's generated `Parser/parser.c` emits 459 rule
-//! functions from 277 declared rules; the other 180 are synthetic. A backend that had to
-//! handle nesting would be re-deriving that expansion, once per target language.
+//! Not an aesthetic choice: CPython's `Parser/parser.c` emits 459 rule functions from
+//! 277 declared rules, and a backend that had to handle nesting would re-derive that
+//! expansion once per target language.
 
 pub mod analysis;
 pub mod desugar;
@@ -46,19 +46,17 @@ pub struct Meta {
 
 #[derive(Clone, Debug)]
 pub struct Ir {
-    /// The grammar file, kept so spans can be resolved back to what was written. A
-    /// backend that wants to quote an alternative should not have to reconstruct it.
+    /// Kept so a backend quoting an alternative need not reconstruct it from spans.
     pub source: String,
     pub metas: Vec<Meta>,
-    /// Declared token types, in source order. Empty when the grammar has no `tokens`
-    /// block, which means the backend's built-in set applies.
+    /// In source order, and empty when the grammar has no `tokens` block — which is
+    /// what selects the built-in set.
     pub tokens: Vec<TokenDef>,
     /// Declared rules first, in source order, then synthetic ones. `rules[i].id == i`.
     pub rules: Vec<Rule>,
     pub start: RuleId,
-    /// The declared AST, when the grammar has an `ast { … }` block. Actions have already
-    /// been checked against it, and a backend emits its types. Without one there is
-    /// nothing to build, so the backend falls back to a generic tree.
+    /// Actions are already checked against it. Without one there is nothing to build,
+    /// so the backend falls back to a generic tree.
     pub schema: Option<crate::ast::Schema>,
 }
 
@@ -101,8 +99,8 @@ pub struct Pattern {
 }
 
 impl Pattern {
-    /// The pattern with its flags folded in as an inline group, which is how every
-    /// engine we target spells them.
+    /// Flags folded in as an inline group, which is how every engine we target spells
+    /// them.
     pub fn source(&self) -> String {
         if self.flags.is_empty() {
             self.regex.clone()
@@ -116,17 +114,16 @@ impl Pattern {
 pub struct Rule {
     pub id: RuleId,
     pub name: String,
-    /// Return type annotation, verbatim. A backend with a declared AST to resolve it
-    /// against turns it into a type; without one it is opaque text nobody reads.
+    /// Verbatim: only a grammar with a declared AST resolves it into a type.
     pub ty: Option<String>,
     pub flags: Vec<String>,
     pub kind: RuleKind,
     pub alts: Vec<Alt>,
     pub span: Span,
-    /// From the `(memo)` flag. Opt-in: CPython memoises 18 of 277 rules, not all of them.
+    /// From `(memo)`. Opt-in: CPython memoises 18 of 277 rules, not all of them.
     pub memo: bool,
-    /// From the `(error)` flag. Milestone 9 runs these only in the second, error-
-    /// reporting pass; ungated they would match during a normal parse.
+    /// From `(error)`. These belong to the second, error-reporting pass; ungated they
+    /// would match during a normal parse.
     pub second_pass_only: bool,
     /// Computed by [`analysis::mark_left_recursion`].
     pub left_recursive: bool,
@@ -141,11 +138,8 @@ pub struct Alt {
     pub span: Span,
 }
 
-/// An action body.
-///
-/// `text` is the source verbatim, and is all a grammar without an `ast { … }` block has.
-/// `expr` is the parsed action DSL, present only when there is a declared AST — which is
-/// also the only case where a backend compiles the action rather than ignoring it.
+/// An action body. `expr` is present only when there is a declared AST, which is also
+/// the only case where a backend compiles the action rather than ignoring it.
 #[derive(Clone, Debug)]
 pub struct Action {
     pub text: String,
@@ -162,15 +156,13 @@ pub struct Item {
     pub span: Span,
 }
 
-/// A leaf of a flattened alternative.
-///
-/// `Optional`, `Lookahead` and `Forced` wrap another kind, but that inner kind is always
-/// a leaf — grouping has already been lifted into a synthetic rule.
+/// A leaf of a flattened alternative. `Optional`, `Lookahead` and `Forced` wrap another
+/// kind, but that inner kind is always a leaf: grouping is already lifted into a rule.
 #[derive(Clone, Debug)]
 pub enum ItemKind {
-    /// Reference to a rule, declared or synthetic.
+    /// Declared or synthetic.
     Rule(RuleId),
-    /// Reference to a token type, e.g. `NAME`.
+    /// A token type, e.g. `NAME`.
     Token(String),
     /// A reserved word, written `'if'`.
     Keyword(String),
@@ -189,7 +181,7 @@ pub enum ItemKind {
 // ---- debug rendering ----------------------------------------------------------
 
 impl Ir {
-    /// Render the IR back as grammar-like text, so the desugaring can be eyeballed.
+    /// Grammar-like text, so the desugaring can be eyeballed.
     pub fn dump(&self) -> String {
         let mut out = String::new();
         for meta in &self.metas {

@@ -1,8 +1,7 @@
 //! How Python spells names, and how it declares the AST.
 //!
-//! Smaller than the Rust backend's counterpart, and the difference is the point: Python
-//! is dynamically typed, so there is no return type to render and no handle type to
-//! name. All that is left is naming — and one hard limit Rust does not have, since
+//! Smaller than the Rust counterpart because there is no return type to render and no
+//! handle type to name — only naming, and one hard limit Rust does not have, since
 //! Python has no equivalent of a raw identifier.
 
 use std::fmt::Write as _;
@@ -30,9 +29,7 @@ impl Naming for Python<'_> {
 }
 
 impl Declarations for Python<'_> {
-    // `ty_text` keeps its default — the empty string. Nothing in generated Python names
-    // a type, which is exactly the axis of contrast Python was chosen for (`PLAN.md`
-    // §8): the driver asks for a type's spelling and a dynamic target has none to give.
+    // `ty_text` keeps its default: nothing in generated Python names a type.
 
     fn decls_header(&self) -> String {
         String::from(
@@ -57,8 +54,7 @@ impl Declarations for Python<'_> {
 
     fn node_decl(&self, d: &DeclSpec, variants: &[VariantSpec]) -> String {
         match d.shape {
-            // One variant, named after the type: its fields are always present, so they
-            // can be slots on the class itself with no discriminant to read first.
+            // Fields always present, so they are slots on the class with no discriminant.
             Shape::Product => class(d.name, &variants[0].fields, true),
             _ => {
                 let mut out = format!(
@@ -146,10 +142,8 @@ class Parsed:
         for t in &plan.types {
             let f = t.fn_name();
 
-            // An enumeration's value is the whole node, so its dump is a plain function
-            // over the value rather than a method that reads the arena. Spelled out
-            // rather than reaching for the member's own name, so that the text comes
-            // from the plan here exactly as it does in every other target.
+            // Spelled out rather than reaching for the member's own name, so the text
+            // comes from the plan here exactly as it does in every other target.
             if t.shape == Shape::Value {
                 let arms: String = t
                     .variants
@@ -175,8 +169,7 @@ def {f}(v):
             }
 
             let body = match t.shape {
-                // A product's fields sit on the node itself, so there is nothing to
-                // dispatch on.
+                // Fields sit on the node itself, so there is nothing to dispatch on.
                 Shape::Product => {
                     let v = &t.variants[0];
                     let reads: Vec<String> =
@@ -199,14 +192,14 @@ def {f}(v):
                             value(plan, v, &reads, "self")
                         );
                     }
-                    // Every variant is covered, so falling through means the node was
-                    // built by something other than this parser.
+                    // Every variant is covered, so falling through means the node came
+                    // from something other than this parser.
                     format!("{arms}    raise AssertionError(_n.kind)\n")
                 }
             };
 
-            // Attached to `Ast` afterwards rather than written into its body: the arena
-            // is emitted by `arena_decl`, and a class cannot be reopened in Python.
+            // Attached afterwards because `arena_decl` already closed the class, and
+            // Python cannot reopen one.
             let _ = write!(
                 methods,
                 "
@@ -222,8 +215,7 @@ Ast.{f} = _{f}
             );
         }
 
-        // One entry point whatever the start rule produces, so that every target answers
-        // `parse(src).dump()` and the harness needs no per-grammar knowledge.
+        // So the harness can call `parse(src).dump()` with no per-grammar knowledge.
         let root = dump_value(plan, "self.root", &plan.root, "self.ast");
 
         format!(
@@ -248,7 +240,6 @@ Parsed.dump = _parsed_dump
     }
 }
 
-/// One variant's rendering: the literal chunks with each field's value between them.
 fn value(plan: &Plan, v: &dump::DumpVariant, reads: &[String], arena: &str) -> String {
     let mut parts = vec![py_str(&v.chunks[0])];
     for (i, f) in v.fields.iter().enumerate() {
@@ -258,10 +249,8 @@ fn value(plan: &Plan, v: &dump::DumpVariant, reads: &[String], arena: &str) -> S
     parts.join(" + ")
 }
 
-/// How one value of type `ty`, reached by the expression `code`, renders itself.
-///
-/// `arena` is the expression holding the `Ast` — `self` inside its own methods, and the
-/// attribute inside `Parsed.dump`, which is the one caller that is not the arena itself.
+/// `arena` is whatever holds the `Ast`: `self` inside its own methods, and the attribute
+/// inside `Parsed.dump`, the one caller that is not the arena itself.
 fn dump_value(plan: &Plan, code: &str, ty: &Ty, arena: &str) -> String {
     if let Some(t) = dump::fn_for(plan, ty) {
         return match t.shape {
@@ -278,18 +267,17 @@ fn dump_value(plan: &Plan, code: &str, ty: &Ty, arena: &str) -> String {
             dump_value(plan, "_x", inner, arena)
         ),
         // `code` is a plain attribute read, so evaluating it twice costs nothing and
-        // saves a walrus that would only make the line harder to read.
+        // saves a walrus.
         Ty::Opt(inner) => format!(
             "({} if {code} is not None else {})",
             dump_value(plan, code, inner, arena),
             py_str(dump::NONE)
         ),
-        // Neither reaches a declared field: `Unknown` and `Unit` are not writable types.
+        // Unreachable: `Unknown` and `Unit` are not writable as field types.
         _ => py_str("?"),
     }
 }
 
-/// One node class: its slots, its constructor, and a shared `__repr__`.
 fn class(name: &str, fields: &[FieldSpec], with_span: bool) -> String {
     let mut names: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
     if with_span {
@@ -306,8 +294,8 @@ fn class(name: &str, fields: &[FieldSpec], with_span: bool) -> String {
         ),
     };
 
-    // A variant with no fields needs no constructor: the default one already takes
-    // nothing, and an empty `def` body would not even parse.
+    // With no fields the default constructor already suffices, and an empty `def` body
+    // would not parse.
     let ctor = match names.as_slice() {
         [] => String::new(),
         _ => {
@@ -327,12 +315,8 @@ class {name}:
     )
 }
 
-/// Python keywords. Unlike Rust, there is no escape hatch — no raw identifiers — so a
-/// field named `class` cannot be emitted at all and has to be renamed in the grammar.
-///
 /// Note what is *not* here: `match`, `case` and `type` are soft keywords, legal as
-/// identifiers. A grammar field called `type` needs `r#type` in Rust and nothing here,
-/// which is exactly the sort of thing a per-target escaping hook has to allow for.
+/// identifiers, so a field called `type` needs `r#type` in Rust and nothing at all here.
 const KEYWORDS: &[&str] = &[
     "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue",
     "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import",

@@ -1,14 +1,8 @@
-//! The token table every backend builds, differing only in what a pattern compiles to.
+//! The token table every backend builds, differing only in what a pattern compiles to —
+//! hence the type parameter (`PLAN.md` §3).
 //!
-//! Shared because this is the *language* rather than a target detail. A grammar with no
-//! `tokens { … }` block gets [`DEFAULT_TOKENS`], and if each backend kept its own copy
-//! of that list the same grammar could quietly tokenise differently per target — which
-//! is exactly the class of bug the differential harness exists to catch, and better not
-//! to make possible.
-//!
-//! What is *not* shared is the payload: Rust compiles each pattern to a DFA because it
-//! has no regex engine, Python renders it back to source because it has one (`PLAN.md`
-//! §3). Hence the type parameter.
+//! Shared because this is the language rather than a target detail: two copies of
+//! [`DEFAULT_TOKENS`] would let the same grammar tokenise differently per target.
 
 use crate::diag::{Diagnostic, Result, Span};
 use crate::ir::{Ir, ItemKind, Rule, TokenDef};
@@ -16,8 +10,7 @@ use crate::ir::{Ir, ItemKind, Rule, TokenDef};
 /// Synthesised by the tokeniser rather than declared, so it is never in the table.
 pub const ENDMARKER: &str = "ENDMARKER";
 
-/// What a grammar gets when it declares no `tokens { … }` block, so that grammars
-/// written before the block existed still generate. Ordered: first match wins.
+/// What a grammar declaring no `tokens { … }` block gets. Ordered: first match wins.
 pub const DEFAULT_TOKENS: &[(&str, &[&str])] = &[
     ("NAME", &["[A-Za-z_][A-Za-z0-9_]*"]),
     ("NUMBER", &[r"[0-9]+(\.[0-9]+)?"]),
@@ -99,12 +92,9 @@ impl<P> Tokens<P> {
     }
 }
 
-/// Every punctuation literal the grammar mentions, longest first.
-///
-/// Longest first so the tokeniser's first match is the greediest one, and `**` is one
-/// token rather than two. Alphanumeric literals such as `'true'` are excluded: the
-/// tokeniser produces those as identifiers, and matching them here would split
-/// `truthy` into `true` + `thy`.
+/// Longest first, so the tokeniser's first match is the greediest and `**` is one token
+/// rather than two. Alphanumeric literals are excluded: they arrive as identifiers, and
+/// matching them here would split `truthy` into `true` + `thy`.
 pub fn punctuation_literals(ir: &Ir) -> Vec<&str> {
     let mut lits: Vec<&str> = Vec::new();
     for rule in &ir.rules {

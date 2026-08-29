@@ -1,20 +1,13 @@
-//! Compile a validated `Hir` to a DFA table.
+//! Compile a validated `Hir` to a DFA table. `regex-automata` builds the automaton and
+//! is a generator-only dependency; the extraction is ours.
 //!
-//! `regex-automata` builds the automaton — it is the engine half of the `regex` crate and
-//! a **generator-only** dependency. What is ours is the extraction: walking the finished
-//! DFA and writing it out as data a runtime with no regex engine can interpret.
+//! The DFA is byte-oriented, with Unicode classes already encoded as UTF-8 sequences, so
+//! a runtime iterating bytes gets Unicode matching without knowing anything about it.
 //!
-//! Two things about that walk are worth knowing.
-//!
-//! The DFA is **byte-oriented**. Unicode classes are already encoded as UTF-8 byte
-//! sequences, so the runtime iterates bytes and gets Unicode matching without knowing
-//! anything about it.
-//!
-//! Match detection in `regex-automata` is **delayed by one byte**: entering a match state
-//! on the byte at index `i` means a match ended at `i`. Extraction un-delays it by asking
-//! each state what would happen if the input stopped there — `is_match_state` after
-//! `next_eoi_state` — so the emitted `accepting` flag means what it says and the runtime
-//! loop stays a plain "walk and remember the last accept".
+//! Match detection in `regex-automata` is delayed by one byte — entering a match state
+//! on byte `i` means a match ended at `i`. Extraction un-delays it (`is_match_state`
+//! after `next_eoi_state`), so `accepting` means what it says and the runtime loop stays
+//! a plain "walk and remember the last accept".
 
 use std::collections::HashMap;
 
@@ -39,10 +32,8 @@ pub struct DfaState {
 }
 
 impl Dfa {
-    /// Longest prefix of `s` this automaton accepts, in bytes.
-    ///
-    /// Mirrors `runtime::dfa_match`; the generator having its own copy is what lets the
-    /// engine be tested directly rather than only through a generated parser.
+    /// Longest prefix of `s` this automaton accepts, in bytes. A deliberate copy of
+    /// `runtime::dfa_match`, so the engine can be tested without a generated parser.
     pub fn find(&self, s: &str) -> Option<usize> {
         let mut state = 0usize;
         let mut last = self.states[0].accepting.then_some(0);
@@ -140,11 +131,9 @@ fn extract(dfa: &dense::DFA<Vec<u32>>) -> Result<Dfa, String> {
     Ok(dedup(prune(Dfa { states })))
 }
 
-/// Merge states that became identical once the dead ends were pruned.
-///
 /// `regex-automata` minimises before we prune, so two states can differ only in which
-/// dead end they point at and survive as duplicates. Repeat until nothing merges: a
-/// merge rewrites transitions, which can make another pair identical.
+/// dead end they point at and survive as duplicates. Repeated until nothing merges,
+/// because a merge rewrites transitions and can make another pair identical.
 fn dedup(mut dfa: Dfa) -> Dfa {
     /// A state's observable behaviour: what it accepts and where it goes.
     type Signature = (bool, Vec<(u8, u8, u32)>);
@@ -195,12 +184,9 @@ fn dedup(mut dfa: Dfa) -> Dfa {
     }
 }
 
-/// Drop states from which no match is reachable, and the transitions into them.
-///
-/// A leftmost-first DFA has an explicit "match already determined, stop" state, so every
-/// state carries transitions for the whole byte range. Those are dead ends — the runtime
-/// breaking on a missing transition means the same thing — and dropping them is what
-/// keeps the emitted tables readable as well as small.
+/// A leftmost-first DFA gives every state transitions over the whole byte range, most of
+/// them into an explicit "stop" state. Dropping those is safe — the runtime breaking on
+/// a missing transition means the same thing — and keeps the emitted tables readable.
 fn prune(dfa: Dfa) -> Dfa {
     let n = dfa.states.len();
     let mut useful: Vec<bool> = dfa.states.iter().map(|s| s.accepting).collect();

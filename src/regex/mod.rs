@@ -1,22 +1,14 @@
 //! Token patterns: the portable subset, and a compiler to DFA tables.
 //!
-//! Two separate jobs, and only one of them is every backend's business.
+//! [`validate`] runs for every target, and defines the subset a pattern may use if it is
+//! to mean the same thing in every engine — which is what lets a Python backend hand the
+//! source straight to `re` without the grammar silently meaning something else there.
 //!
-//! [`validate`] runs for **all** targets. It defines the portable subset — the syntax a
-//! pattern may use if it is to mean the same thing in every engine — and it is the reason
-//! a Python backend can simply hand the pattern source to `re`, and a JavaScript one to
-//! `RegExp`, without the grammar silently meaning something else there.
+//! [`build`] is only for targets with no regex of their own. Shipping a DFA to Python
+//! would reimplement `re` for no reason.
 //!
-//! [`build`] compiles to a DFA table, and is for targets with **no regex of their own**.
-//! Rust has none in its standard library, and C has none at all, so those backends emit
-//! transition tables and walk them with a twenty-line loop. A target whose standard
-//! library already has an engine should skip this entirely — shipping a DFA to Python
-//! would be reimplementing `re` for no reason.
-//!
-//! Both jobs are done by the `regex` crate's own halves, `regex-syntax` and
-//! `regex-automata`, as **generator-only** dependencies: nothing they produce reaches a
-//! generated parser, which receives a table. What is ours is the subset check and the
-//! extraction of that table.
+//! `regex-syntax` and `regex-automata` are generator-only dependencies: nothing they
+//! produce reaches a generated parser, which receives a table.
 //!
 //! ## The subset
 //!
