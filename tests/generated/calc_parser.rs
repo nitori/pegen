@@ -345,6 +345,11 @@ impl Parsed {
         let _a = &self.ast;
         _a.dump_expr(self.root)
     }
+
+    /// The same text as `dump`, re-indented for reading.
+    pub fn dump_pretty(&self, indent: usize) -> String {
+        rt::pretty(&self.dump(), indent)
+    }
 }
 
 // ---- token tables ----------------------------------------------------------

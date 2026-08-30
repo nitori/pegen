@@ -27,7 +27,8 @@ and run by something. `tests/differential.rs` also diffs it against the Python b
 so those paths are checked for agreement and not only for compiling.
 
 `expr.peg` declares no `ast { … }` block, so its parser is the one that still builds a
-generic `Node` tree — which keeps that path compiled too.
+generic `Node` tree — which keeps that path compiled too. It is also the one with no
+`dump_pretty`: there is no declared list to break, so the method would have nothing to do.
 
 To refresh after changing the emitter or a grammar:
 

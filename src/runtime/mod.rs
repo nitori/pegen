@@ -160,6 +160,66 @@ pub fn dump_token(t: &Token) -> String {
     dump_str(&t.text)
 }
 
+/// The canonical dump re-indented for reading, breaking only inside non-empty lists:
+/// everything else on a line is what one node is made of, and splitting it buys nothing.
+///
+/// A pass over finished text rather than a second rendering path, so no target can indent
+/// differently from another — the agreement is inherited from the form they already share.
+pub fn pretty(text: &str, indent: usize) -> String {
+    let mut out = String::with_capacity(text.len() * 2);
+    let mut stack = Vec::new();
+    let mut level = 0usize;
+    let mut chars = text.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                out.push('"');
+                while let Some(c) = chars.next() {
+                    out.push(c);
+                    match c {
+                        '\\' => out.extend(chars.next()),
+                        '"' => break,
+                        _ => {}
+                    }
+                }
+            }
+            '[' if chars.peek() == Some(&']') => {
+                chars.next();
+                out.push_str("[]");
+            }
+            '[' => {
+                stack.push(true);
+                level += 1;
+                out.push('[');
+                newline(&mut out, indent, level);
+            }
+            ']' => {
+                stack.pop();
+                level = level.saturating_sub(1);
+                newline(&mut out, indent, level);
+                out.push(']');
+            }
+            '(' => {
+                stack.push(false);
+                out.push('(');
+            }
+            ')' => {
+                stack.pop();
+                out.push(')');
+            }
+            ' ' if stack.last() == Some(&true) => newline(&mut out, indent, level),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn newline(out: &mut String, indent: usize, level: usize) {
+    out.push('\n');
+    out.extend(std::iter::repeat_n(' ', indent * level));
+}
+
 // ---- errors -----------------------------------------------------------------
 
 /// A hard failure, distinct from `Ok(None)` — "this alternative did not match, try the

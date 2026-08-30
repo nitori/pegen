@@ -66,6 +66,18 @@ enum Command {
     DumpIr { grammar: PathBuf },
     /// Summarise rule and alternative counts.
     Stats { grammar: PathBuf },
+    /// Write out the runtime library a generated parser needs.
+    ///
+    /// The copy is built into this binary, so it always matches the parsers this binary
+    /// generates — and is reachable when the source tree it came from is not.
+    Runtime {
+        /// Language whose runtime to write.
+        #[arg(short, long, value_enum)]
+        target: Target,
+        /// Directory to write it into, created if it is not there.
+        #[arg(value_name = "DIR", default_value = ".")]
+        dir: PathBuf,
+    },
 }
 
 fn main() -> ExitCode {
@@ -121,12 +133,41 @@ fn generate(cli: &Cli) -> Result<(), String> {
     Ok(())
 }
 
+/// Write the runtime out, and say where it went and how to reach it: an import that does
+/// not resolve is the whole reason this command exists.
+fn runtime(target: Target, dir: &Path) -> Result<(), String> {
+    let (name, code, hint) = match target {
+        Target::Rust => (
+            pegen::backend::rust::RUNTIME_FILE,
+            pegen::backend::rust::RUNTIME,
+            "declare it with `mod pegen_runtime;` and generate with \
+             `--runtime crate::pegen_runtime`",
+        ),
+        Target::Python => (
+            pegen::backend::python::RUNTIME_FILE,
+            pegen::backend::python::RUNTIME,
+            "put its directory on PYTHONPATH, or keep it beside the generated parser",
+        ),
+    };
+
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("error: cannot create {}: {e}\n", dir.display()))?;
+    let path = dir.join(name);
+    std::fs::write(&path, code)
+        .map_err(|e| format!("error: cannot write {}: {e}\n", path.display()))?;
+
+    println!("wrote {}", path.display());
+    println!("note: {hint}");
+    Ok(())
+}
+
 fn inspect(cmd: &Command) -> Result<(), String> {
     let path = match cmd {
         Command::Check { grammar }
         | Command::DumpCst { grammar }
         | Command::DumpIr { grammar }
         | Command::Stats { grammar } => grammar,
+        Command::Runtime { target, dir } => return runtime(*target, dir),
     };
     let source = read(path)?;
     let render = |d: pegen::Diagnostic| d.render(&path.display().to_string(), &source);
@@ -147,6 +188,7 @@ fn inspect(cmd: &Command) -> Result<(), String> {
         }
         Command::DumpIr { .. } => pegen::compile(&source).map_err(render)?.dump(),
         Command::Stats { .. } => stats(&pegen::compile(&source).map_err(render)?),
+        Command::Runtime { .. } => unreachable!("it has no grammar, and returned above"),
     };
     print!("{out}");
     Ok(())

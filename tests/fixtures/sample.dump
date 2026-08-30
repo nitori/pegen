@@ -1,0 +1,46 @@
+(Object members=[
+    (Member key="name" value=(Str value="pegen"))
+    (Member key="version" value=(Num value="3"))
+    (Member key="released" value=(Bool value=false))
+    (Member key="homepage" value=(Null))
+    (Member key="tags" value=(Array items=[
+        (Str value="parser")
+        (Str value="peg")
+        (Str value="codegen")
+    ]))
+    (Member key="unicode" value=(Str value="héllo wörld ☃ 😀 日本語"))
+    (Member key="escapes" value=(Str value="quote:\" backslash:\\ newline:\n tab:\t codepoint:☺ pair:😀"))
+    (Member key="numbers" value=(Array items=[
+        (Num value="0")
+        (Num value="-1")
+        (Num value="1.5")
+        (Num value="-2.25")
+        (Num value="2e10")
+        (Num value="-3.5e-2")
+        (Num value="1E+3")
+        (Num value="0.0")
+    ]))
+    (Member key="empty" value=(Object members=[
+        (Member key="object" value=(Object members=[]))
+        (Member key="array" value=(Array items=[]))
+        (Member key="nested" value=(Array items=[
+            (Array items=[])
+            (Object members=[])
+        ]))
+    ]))
+    (Member key="deep" value=(Object members=[
+        (Member key="one" value=(Object members=[
+            (Member key="two" value=(Object members=[
+                (Member key="three" value=(Object members=[
+                    (Member key="four" value=(Array items=[
+                        (Object members=[
+                            (Member key="five" value=(Bool value=true))
+                        ])
+                    ]))
+                ]))
+            ]))
+        ]))
+    ]))
+    (Member key="tabbed" value=(Str value="a tab before and after the colon"))
+    (Member key="trailing_whitespace_after_this_value" value=(Num value="1"))
+])

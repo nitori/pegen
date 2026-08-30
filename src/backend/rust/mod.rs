@@ -32,6 +32,15 @@ use crate::ir::{Ir, Rule};
 use crate::regex::{self, Dfa};
 use types::quote;
 
+/// The runtime a generated parser uses, carried in the binary so it can be vendored into
+/// a project that would rather not depend on the whole generator for it. Self-contained
+/// by design — `the_rust_runtime_stands_alone` is what keeps it that way.
+pub const RUNTIME: &str = include_str!("../../runtime/mod.rs");
+
+/// A suggestion, unlike Python's: the module path is whatever `--runtime` says, and this
+/// is only the name that matches the hint the CLI prints.
+pub const RUNTIME_FILE: &str = "pegen_runtime.rs";
+
 pub struct Options {
     /// As written in the generated `use`.
     pub runtime: String,

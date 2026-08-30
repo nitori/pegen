@@ -29,6 +29,15 @@ use crate::ir::{Ir, Rule};
 use crate::regex;
 use action::Fresh;
 
+/// The runtime a generated parser imports, carried in the binary: an installed `pegen` is
+/// nowhere near the source tree this file came from, and the import has to resolve
+/// somewhere. Embedding it also ties the two versions together — the runtime written out
+/// is the one this binary generates against.
+pub const RUNTIME: &str = include_str!("../../../runtime/python/pegen_runtime.py");
+
+/// Fixed, not a suggestion: it is the module name in the generated `from … import`.
+pub const RUNTIME_FILE: &str = "pegen_runtime.py";
+
 pub struct Options {
     /// As written in the generated `from … import`.
     pub runtime: String,
@@ -123,6 +132,7 @@ impl Backend for Python<'_> {
         match self.typed {
             true => {
                 imports.push("node_repr");
+                imports.push("pretty");
                 if let Some(t) = types {
                     imports.extend(crate::backend::dump::helpers(t.schema));
                 }
@@ -225,9 +235,10 @@ class {name}:
     /// A generated module is also a script, which a generated Rust file cannot be. The
     /// import is inside the block so that using this as a library costs nothing.
     fn epilogue(&self) -> String {
+        // A generic tree has no lists to break, so it has no laid-out form to ask for.
         let render = match self.typed {
-            true => "dump",
-            false => "sexp",
+            true => "dump_pretty(2)",
+            false => "sexp()",
         };
         format!(
             "
@@ -241,7 +252,7 @@ if __name__ == \"__main__\":
                 _src = _f.read().decode(\"utf-8\")
         else:
             _src = sys.stdin.buffer.read().decode(\"utf-8\")
-        print(Parser.parse(_src).{render}())
+        print(Parser.parse(_src).{render})
     except (OSError, UnicodeError, ParseError) as _e:
         print(f\"error: {{_e}}\", file=sys.stderr)
         raise SystemExit(1)

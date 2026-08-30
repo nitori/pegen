@@ -443,6 +443,11 @@ impl Parsed {
         let _a = &self.ast;
         format!("[{}]", self.root.iter().map(|_x| _a.dump_stmt(*_x)).collect::<Vec<_>>().join(" "))
     }
+
+    /// The same text as `dump`, re-indented for reading.
+    pub fn dump_pretty(&self, indent: usize) -> String {
+        rt::pretty(&self.dump(), indent)
+    }
 }
 
 // ---- token tables ----------------------------------------------------------

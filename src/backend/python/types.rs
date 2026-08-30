@@ -234,7 +234,13 @@ def _parsed_dump(self):
     return {root}
 
 
+def _parsed_dump_pretty(self, indent=4):
+    \"\"\"The same text as `dump`, re-indented for reading.\"\"\"
+    return pretty(self.dump(), indent)
+
+
 Parsed.dump = _parsed_dump
+Parsed.dump_pretty = _parsed_dump_pretty
 "
         )
     }

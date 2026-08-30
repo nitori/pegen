@@ -447,12 +447,24 @@ fn a_generated_python_parser_runs_as_a_script() {
     let doc = dir.with_file_name("script_input.json");
     std::fs::write(&doc, "{\"a\": [1, true], \"é\": \"ü\"}").expect("write input");
 
+    // Laid out, which is the whole reason to run a parser from a shell — and so also the
+    // one place a Rust/Python disagreement about layout would reach a person.
     let (ok, stdout, stderr) = run(&[doc.to_str().expect("utf-8 path")]);
     assert!(ok, "a valid document should exit zero: {stderr}");
     assert_eq!(
         stdout,
-        r#"(Object members=[(Member key="a" value=(Array items=[(Num value="1") (Bool value=true)])) (Member key="é" value=(Str value="ü"))])"#
+        r#"(Object members=[
+  (Member key="a" value=(Array items=[
+    (Num value="1")
+    (Bool value=true)
+  ]))
+  (Member key="é" value=(Str value="ü"))
+])"#
     );
+
+    let src = std::fs::read_to_string(&doc).expect("read the document back");
+    let ours = json::Parser::parse(&src).expect("valid").dump_pretty(2);
+    assert_eq!(stdout, ours, "the two runtimes indent differently");
 
     // A parse error is a message and a non-zero exit, not a traceback.
     std::fs::write(&doc, "[1,").expect("write input");
@@ -466,4 +478,111 @@ fn a_generated_python_parser_runs_as_a_script() {
     assert!(!ok, "a missing file should exit non-zero");
     assert!(stderr.starts_with("error: "), "got: {stderr}");
     assert!(!stderr.contains("Traceback"), "got: {stderr}");
+}
+
+/// `pegen runtime -t python` has to emit everything the import needs, with the source
+/// tree nowhere in sight.
+///
+/// The embedding itself cannot rot — `include_str!` fails to compile if the path moves.
+/// What can rot is the *shape*: split the runtime across two files and this command would
+/// go on emitting one of them, silently, and nothing else here would notice.
+#[test]
+fn the_emitted_python_runtime_is_all_a_parser_needs() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        return; // no python3 to ask
+    }
+
+    let dir: PathBuf = Path::new(env!("CARGO_TARGET_TMPDIR")).join("vendored");
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    std::fs::write(dir.join(python::RUNTIME_FILE), python::RUNTIME).expect("write runtime");
+
+    let code = pegen::generate_python(include_str!("../grammar/json.peg"), &Default::default())
+        .expect("grammar should generate");
+    std::fs::write(dir.join("vendored_parser.py"), &code).expect("write parser");
+    std::fs::write(dir.join("doc.json"), "{\"a\": [1, null]}").expect("write input");
+
+    // Beside the parser and nowhere else: no PYTHONPATH, and the working directory is the
+    // one holding both files rather than the repository.
+    let out = Command::new("python3")
+        .arg("vendored_parser.py")
+        .arg("doc.json")
+        .current_dir(&dir)
+        .env_remove("PYTHONPATH")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .env("PYTHONIOENCODING", "utf-8")
+        .output()
+        .expect("python3 runs");
+
+    assert!(
+        out.status.success(),
+        "a vendored runtime should be enough:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "(Object members=[\n  (Member key=\"a\" value=(Array items=[\n    (Num value=\"1\")\n    (Null)\n  ]))\n])"
+    );
+}
+
+/// `pretty` is a pass over the canonical text, so the two runtimes owe each other the
+/// same agreement on it that they owe on the text itself — over a whole corpus, and not
+/// only the one document a reader would think to look at.
+#[test]
+fn the_two_backends_indent_the_same_way() {
+    // Results come back hex-encoded: a pretty dump spans lines, so the one-line-per-input
+    // framing the other drivers rely on would not survive.
+    const DRIVER: &str = "\
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location('generated', sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+for hexed in sys.argv[3:]:
+    try:
+        out = m.Parser.parse(bytes.fromhex(hexed).decode()).dump_pretty(int(sys.argv[2]))
+    except Exception as e:
+        out = '!' + str(e)
+    print(out.encode().hex())
+";
+    let Some(module) = python_module("json", include_str!("../grammar/json.peg")) else {
+        return; // no python3 to ask
+    };
+
+    // Zero is not "off": it is every break with no indentation, which is what catches a
+    // runtime that decides for itself when a tree is small enough to leave alone.
+    for indent in [0, 2, 4] {
+        let hex = |s: &str| s.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+        let out = Command::new("python3")
+            .arg("-c")
+            .arg(DRIVER)
+            .arg(&module)
+            .arg(indent.to_string())
+            .args(JSON_CORPUS.iter().map(|s| hex(s)))
+            .env("PYTHONPATH", "runtime/python")
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .env("PYTHONIOENCODING", "utf-8")
+            .output()
+            .expect("python3 runs");
+        assert!(
+            out.status.success(),
+            "the generated Python parser failed to run:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let theirs: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|line| {
+                let bytes: Vec<u8> = (0..line.len())
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(&line[i..i + 2], 16).expect("hex"))
+                    .collect();
+                String::from_utf8(bytes).expect("utf-8")
+            })
+            .collect();
+
+        let ours = rust_trees!(json, JSON_CORPUS, |p: &json::Parsed| p.dump_pretty(indent));
+        assert_eq!(ours.len(), theirs.len(), "one result per input");
+        for ((src, a), b) in JSON_CORPUS.iter().zip(&ours).zip(&theirs) {
+            assert_eq!(a, b, "backends indent {src:?} differently at {indent}");
+        }
+    }
 }

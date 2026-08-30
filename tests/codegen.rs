@@ -1150,6 +1150,73 @@ fn the_json_parser_reads_a_whole_file() {
     assert_eq!(json_text(&text), text, "the render is not valid JSON");
 }
 
+// ---- pretty ------------------------------------------------------------------
+
+#[test]
+fn pretty_breaks_only_inside_non_empty_lists() {
+    use pegen::runtime::pretty;
+
+    assert_eq!(
+        pretty(r#"(Object members=[(Member key="a" value=(Null))])"#, 4),
+        "(Object members=[\n    (Member key=\"a\" value=(Null))\n])"
+    );
+    // An empty list is not worth three lines.
+    assert_eq!(pretty("(Object members=[])", 4), "(Object members=[])");
+    // A node with no list of its own stays on one line however deep it nests.
+    assert_eq!(pretty("(A b=(C d=(E)))", 4), "(A b=(C d=(E)))");
+    // Depth comes from the lists, not from the parentheses between them.
+    assert_eq!(
+        pretty("(A xs=[(B ys=[(C)])])", 2),
+        "(A xs=[\n  (B ys=[\n    (C)\n  ])\n])"
+    );
+    // Zero indents nothing but still breaks, which is what makes it different from
+    // asking for the canonical form.
+    assert_eq!(pretty("(A xs=[(B) (C)])", 0), "(A xs=[\n(B)\n(C)\n])");
+}
+
+/// The dump escapes `"` and `\` and nothing else, so a bracket or a space inside a string
+/// arrives as itself. Reading one as structure is the mistake this format invites.
+#[test]
+fn pretty_does_not_read_string_contents_as_structure() {
+    let doc = json::Parser::parse(r#"{"a": "[1, 2] (x) \" ]"}"#).expect("valid");
+    assert_eq!(
+        doc.dump_pretty(4),
+        "(Object members=[\n    (Member key=\"a\" value=(Str value=\"[1, 2] (x) \\\" ]\"))\n])"
+    );
+}
+
+/// `pegen runtime -t rust` writes one file into someone else's project, so the runtime
+/// has to be reachable without the crate around it.
+///
+/// A `crate::` path or a dependency would compile fine here and only fail there, which is
+/// exactly the kind of breakage nobody finds until a user reports it.
+#[test]
+fn the_rust_runtime_stands_alone() {
+    let rt = pegen::backend::rust::RUNTIME;
+    assert!(!rt.contains("crate::"), "the runtime reaches back into pegen");
+
+    for line in rt.lines().filter(|l| l.starts_with("use ")) {
+        assert!(
+            line.starts_with("use std::"),
+            "the runtime needs something a bare file would not have: {line}"
+        );
+    }
+}
+
+/// The layout of a whole document, against a file a human wrote out by hand.
+///
+/// The unit cases above each check one rule; only a real tree shows what the rules
+/// compose into, and only a reader deciding it looks right settles whether that is worth
+/// having. Regenerating this fixture from the code it checks would prove nothing.
+#[test]
+fn pretty_lays_out_a_whole_document() {
+    let doc = json::Parser::parse(include_str!("fixtures/sample.json")).expect("valid");
+    assert_eq!(
+        doc.dump_pretty(4),
+        include_str!("fixtures/sample.dump").trim_end_matches('\n')
+    );
+}
+
 #[test]
 fn a_raw_control_character_in_a_string_is_rejected() {
     // RFC 8259 requires these escaped. The token pattern excludes `\x00-\x1f`.

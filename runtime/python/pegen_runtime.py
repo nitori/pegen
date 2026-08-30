@@ -166,6 +166,65 @@ def dump_token(t):
     return dump_str(t.text)
 
 
+def pretty(text, indent=4):
+    """The canonical dump re-indented for reading.
+
+    Breaks only inside non-empty lists: everything else on a line is what one node is
+    made of, and splitting it buys nothing. A pass over finished text rather than a
+    second rendering path, so no target can indent differently from another — the
+    agreement is inherited from the form they already share.
+    """
+    out, stack, level, i, n = [], [], 0, 0, len(text)
+
+    def newline(k):
+        out.append("\n" + " " * (indent * k))
+
+    while i < n:
+        c = text[i]
+        if c == '"':
+            j = i + 1
+            while j < n:
+                if text[j] == "\\":
+                    j += 2
+                elif text[j] == '"':
+                    j += 1
+                    break
+                else:
+                    j += 1
+            out.append(text[i:j])
+            i = j
+        elif c == "[" and text[i + 1 : i + 2] == "]":
+            out.append("[]")
+            i += 2
+        elif c == "[":
+            stack.append(True)
+            level += 1
+            out.append("[")
+            newline(level)
+            i += 1
+        elif c == "]":
+            if stack:
+                stack.pop()
+            level = max(level - 1, 0)
+            newline(level)
+            out.append("]")
+            i += 1
+        elif c in "()":
+            if c == "(":
+                stack.append(False)
+            elif stack:
+                stack.pop()
+            out.append(c)
+            i += 1
+        elif c == " " and stack and stack[-1]:
+            newline(level)
+            i += 1
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
 class ParseError(Exception):
     """A hard failure: the parse cannot continue.
 
