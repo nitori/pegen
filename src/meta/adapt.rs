@@ -36,24 +36,28 @@ fn lift(source: &str, e: &crate::runtime::ParseError) -> crate::diag::Diagnostic
 }
 
 /// Byte offset to line and column, for a source read once.
-struct Lines {
+struct Lines<'a> {
+    source: &'a str,
     /// Byte offset of the start of each line.
     starts: Vec<usize>,
 }
 
-impl Lines {
-    fn new(source: &str) -> Lines {
+impl<'a> Lines<'a> {
+    fn new(source: &'a str) -> Lines<'a> {
         let mut starts = vec![0];
         starts.extend(source.match_indices('\n').map(|(i, _)| i + 1));
-        Lines { starts }
+        Lines { source, starts }
     }
 
+    /// Columns count characters, not the bytes the offsets are in: a caret placed by byte
+    /// lands past its target once anything above U+007F precedes it on the line.
     fn pos(&self, offset: usize) -> Pos {
         let line = self.starts.partition_point(|&s| s <= offset).max(1);
+        let start = self.starts[line - 1];
         Pos {
             offset,
             line: line as u32,
-            col: (offset - self.starts[line - 1]) as u32 + 1,
+            col: self.source[start..offset].chars().count() as u32 + 1,
         }
     }
 
@@ -64,7 +68,7 @@ impl Lines {
 
 struct Adapt<'a> {
     ast: &'a g::Ast,
-    lines: Lines,
+    lines: Lines<'a>,
     source: &'a str,
 }
 

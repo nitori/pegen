@@ -6,6 +6,10 @@
 
 use pegen::runtime::{self as rt, PResult, ParseError, ParserState, tokenize};
 
+// A runtime an upgrade left behind fails here, rather than later at whatever it turns out
+// not to have. Regenerate it with `pegen runtime -t rust <dir>`.
+const _: () = assert!(rt::RUNTIME_VERSION == 1);
+
 // The token tables are at the end of this file: they are data, and several hundred
 // lines of DFA transitions ahead of the parser would bury it.
 
@@ -44,10 +48,7 @@ impl Parser {
         let mut p = Self::new(source, tokens);
         match p.r_start()? {
             Some(root) => Ok(Parsed { ast: p.ast, root }),
-            None => Err(ParseError {
-                msg: "syntax error".to_string(),
-                pos: p.s.byte_pos(),
-            }),
+            None => Err(ParseError::new("syntax error", p.s.byte_pos()).locate(source)),
         }
     }
 

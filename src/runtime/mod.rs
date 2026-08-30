@@ -10,6 +10,15 @@
 use std::collections::HashMap;
 use std::fmt;
 
+/// What generated code expects of this file. Every parser pegen emits checks it, so a
+/// runtime left behind by an upgrade says so at once instead of failing later at whatever
+/// it happens to be missing.
+///
+/// Bump it whenever generated code starts relying on something a previous runtime does
+/// not have. `runtime/python/pegen_runtime.py` declares the same number, and
+/// `the_runtimes_agree_on_their_version` is what keeps the two together.
+pub const RUNTIME_VERSION: u32 = 1;
+
 // ---- spans ------------------------------------------------------------------
 
 /// Attached to every AST node automatically, from the first and last token an
@@ -228,12 +237,78 @@ fn newline(out: &mut String, indent: usize, level: usize) {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParseError {
     pub msg: String,
+    /// The byte offset, which is what the parser actually knows; [`Location`] is a view of
+    /// it, derived once rather than carried on every token to be read for one.
     pub pos: usize,
+    /// Filled in wherever the source is in hand. The escape decoders raise with an offset
+    /// and nothing else, so `tokenize` locates what comes back from them.
+    pub at: Option<Location>,
+}
+
+/// 1-based line and column, and the line itself so an error can draw its own caret.
+///
+/// Columns count characters rather than bytes — what a reader counts, and what CPython's
+/// `SyntaxError.offset` reports, so a tab is one column like anything else.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Location {
+    pub line: u32,
+    pub col: u32,
+    /// Without its line ending.
+    pub text: String,
+}
+
+impl Location {
+    pub fn of(source: &str, pos: usize) -> Location {
+        let mut pos = pos.min(source.len());
+        while !source.is_char_boundary(pos) {
+            pos -= 1;
+        }
+        let start = source[..pos].rfind('\n').map_or(0, |i| i + 1);
+        let end = source[start..].find('\n').map_or(source.len(), |i| start + i);
+        Location {
+            line: source[..start].matches('\n').count() as u32 + 1,
+            col: source[start..pos].chars().count() as u32 + 1,
+            text: source[start..end].trim_end_matches('\r').to_string(),
+        }
+    }
+}
+
+impl ParseError {
+    pub fn new(msg: impl Into<String>, pos: usize) -> ParseError {
+        ParseError { msg: msg.into(), pos, at: None }
+    }
+
+    pub fn locate(mut self, source: &str) -> ParseError {
+        self.at = Some(Location::of(source, self.pos));
+        self
+    }
+
+    /// With the offending line and a caret under it, the way the generator reports a bad
+    /// grammar. One line when the error was never located.
+    pub fn render(&self) -> String {
+        let Some(at) = &self.at else {
+            return self.to_string();
+        };
+        // Expanded in the caret's padding too, so the two stay aligned whatever the
+        // terminal would have done with a tab.
+        let expand = |s: String| s.replace('\t', "    ");
+        let pad = " ".repeat(at.line.to_string().len());
+        let prefix: String = at.text.chars().take(at.col.saturating_sub(1) as usize).collect();
+        format!(
+            "{self}\n{pad} |\n{} | {}\n{pad} | {}^",
+            at.line,
+            expand(at.text.clone()),
+            expand(prefix).replace(|c: char| c != ' ', " ")
+        )
+    }
 }
 
 impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} at byte {}", self.msg, self.pos)
+        match &self.at {
+            Some(at) => write!(f, "{} at {}:{}", self.msg, at.line, at.col),
+            None => write!(f, "{} at byte {}", self.msg, self.pos),
+        }
     }
 }
 
@@ -324,7 +399,7 @@ impl ParserState {
 
     /// Fail the whole parse with a diagnosis, from an `(error)` rule's action.
     pub fn raise<T>(&self, msg: String, pos: usize) -> PResult<T> {
-        Err(ParseError { msg, pos })
+        Err(ParseError::new(msg, pos).locate(&self.source))
     }
 
     /// Match a declared token type by its table index.
@@ -372,10 +447,8 @@ impl ParserState {
         } else {
             format!("`{}`", t.text)
         };
-        ParseError {
-            msg: format!("expected {expected}, found {found}"),
-            pos: self.byte_pos(),
-        }
+        ParseError::new(format!("expected {expected}, found {found}"), self.byte_pos())
+            .locate(&self.source)
     }
 
     pub fn trace(&self, marker: char, rule: &str, alt: usize, detail: &str) {
@@ -558,6 +631,13 @@ pub fn dfa_match(dfa: &Dfa, s: &str) -> Option<usize> {
 /// algorithm rather than a table, so it is written by hand here and, identically, in
 /// every other target's runtime — the differential harness is what holds them together.
 pub fn tokenize(source: &str, table: &TokenTable) -> Result<Vec<Token>, ParseError> {
+    scan(source, table).map_err(|e| e.locate(source))
+}
+
+/// The scan proper. Split out only so that one `map_err` above covers every way it can
+/// fail, the escape decoders included — they see a token's text and an offset, never the
+/// source a line and column are counted in.
+fn scan(source: &str, table: &TokenTable) -> Result<Vec<Token>, ParseError> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     let mut indents: Vec<u32> = vec![0];
@@ -637,11 +717,11 @@ pub fn tokenize(source: &str, table: &TokenTable) -> Result<Vec<Token>, ParseErr
         }
 
         let c = source[pos..].chars().next().expect("pos is inside source");
-        return Err(ParseError { msg: format!("unexpected character `{c}`"), pos });
+        return Err(ParseError::new(format!("unexpected character `{c}`"), pos));
     }
 
     if let Some(delim) = open.first() {
-        return Err(ParseError { msg: format!("unclosed `{delim}`"), pos: source.len() });
+        return Err(ParseError::new(format!("unclosed `{delim}`"), source.len()));
     }
 
     // Close the final logical line, then unwind the indent stack.
@@ -758,10 +838,10 @@ fn line_start(
             });
         }
         if *indents.last().expect("0 is never popped") != width {
-            return Err(ParseError {
-                msg: "unindent does not match any outer indentation level".to_string(),
+            return Err(ParseError::new(
+                "unindent does not match any outer indentation level",
                 pos,
-            });
+            ));
         }
     }
     Ok((pos, true))
@@ -814,7 +894,7 @@ fn cook(text: &str, c: &Cook, at: usize) -> Result<String, ParseError> {
 
         let pos = at + 1 + i;
         let Some(esc) = inner[i + 1..].chars().next() else {
-            return Err(ParseError { msg: "string ends in a backslash".to_string(), pos });
+            return Err(ParseError::new("string ends in a backslash", pos));
         };
         i += 1 + esc.len_utf8();
 
@@ -826,7 +906,7 @@ fn cook(text: &str, c: &Cook, at: usize) -> Result<String, ParseError> {
             out.push(scalar(b, &mut i, pos)?);
             continue;
         }
-        return Err(ParseError { msg: format!("unknown escape `\\{esc}`"), pos });
+        return Err(ParseError::new(format!("unknown escape `\\{esc}`"), pos));
     }
     Ok(out)
 }
@@ -837,21 +917,21 @@ fn scalar(b: &[u8], i: &mut usize, pos: usize) -> Result<char, ParseError> {
     let hi = hex4(b, i, pos)?;
     let value = if (0xD800..0xDC00).contains(&hi) {
         if b.get(*i) != Some(&b'\\') || b.get(*i + 1) != Some(&b'u') {
-            return Err(ParseError { msg: "unpaired surrogate escape".to_string(), pos });
+            return Err(ParseError::new("unpaired surrogate escape", pos));
         }
         *i += 2;
         let lo = hex4(b, i, pos)?;
         if !(0xDC00..0xE000).contains(&lo) {
-            return Err(ParseError { msg: "unpaired surrogate escape".to_string(), pos });
+            return Err(ParseError::new("unpaired surrogate escape", pos));
         }
         0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
     } else if (0xDC00..0xE000).contains(&hi) {
-        return Err(ParseError { msg: "unpaired surrogate escape".to_string(), pos });
+        return Err(ParseError::new("unpaired surrogate escape", pos));
     } else {
         hi
     };
     char::from_u32(value)
-        .ok_or_else(|| ParseError { msg: "escape is not a character".to_string(), pos })
+        .ok_or_else(|| ParseError::new("escape is not a character", pos))
 }
 
 fn hex4(b: &[u8], i: &mut usize, pos: usize) -> Result<u32, ParseError> {
@@ -861,10 +941,7 @@ fn hex4(b: &[u8], i: &mut usize, pos: usize) -> Result<u32, ParseError> {
             .get(*i)
             .map(|c| *c as char)
             .and_then(|c| c.to_digit(16))
-            .ok_or_else(|| ParseError {
-                msg: "`\\u` needs four hexadecimal digits".to_string(),
-                pos,
-            })?;
+            .ok_or_else(|| ParseError::new("`\\u` needs four hexadecimal digits", pos))?;
         v = v * 16 + d;
         *i += 1;
     }

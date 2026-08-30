@@ -122,7 +122,8 @@ impl Backend for Python<'_> {
 
         // Only what the emitted code names: Python has no `#[allow]` to wave an unused
         // import away.
-        let mut imports = vec!["ParseError", "ParserState", "TokenTable", "tokenize"];
+        let mut imports =
+            vec!["RUNTIME_VERSION", "ParseError", "ParserState", "TokenTable", "tokenize"];
         if ir.lexer.layout.is_some() {
             imports.push("Layout");
         }
@@ -151,6 +152,7 @@ impl Backend for Python<'_> {
         imports.sort_unstable();
         let imports: String = imports.iter().map(|n| format!("    {n},\n")).collect();
 
+        let version = crate::runtime::RUNTIME_VERSION;
         let stdlib = match self.needs_enum(types) {
             true => "import enum\nimport re",
             false => "import re",
@@ -167,6 +169,14 @@ impl Backend for Python<'_> {
 
 from {rt} import (
 {imports})
+
+# A runtime an upgrade left behind fails here, rather than later at whatever it turns out
+# not to have.
+if RUNTIME_VERSION != {version}:
+    raise ImportError(
+        f\"{rt} is version {{RUNTIME_VERSION}}, this parser needs {version}; \"
+        \"regenerate it with `pegen runtime -t python <dir>`\"
+    )
 
 # The token tables are at the end of this file: they are data, and a wall of patterns
 # ahead of the parser would bury it.
@@ -196,7 +206,7 @@ class {name}:
         p = {name}(source, tokenize(source, TABLE))
         root = p.{method}()
         if root is None:
-            raise ParseError(\"syntax error\", p.s.byte_pos())
+            raise ParseError(\"syntax error\", p.s.byte_pos()).locate(source)
         return {ok}
 "
             );
@@ -222,7 +232,7 @@ class {name}:
         else:
             if root is not None:
                 return {ok}
-            fallback = ParseError(\"syntax error\", p.s.furthest_pos())
+            fallback = ParseError(\"syntax error\", p.s.furthest_pos()).locate(source)
 
         q = {name}(source, tokenize(source, TABLE))
         q.s.error_rules_enabled = True
@@ -253,7 +263,10 @@ if __name__ == \"__main__\":
         else:
             _src = sys.stdin.buffer.read().decode(\"utf-8\")
         print(Parser.parse(_src).{render})
-    except (OSError, UnicodeError, ParseError) as _e:
+    except ParseError as _e:
+        print(f\"error: {{_e.render()}}\", file=sys.stderr)
+        raise SystemExit(1)
+    except (OSError, UnicodeError) as _e:
         print(f\"error: {{_e}}\", file=sys.stderr)
         raise SystemExit(1)
 "

@@ -144,6 +144,50 @@ fn a_string_dialect_resolves_the_escapes() {
     assert_eq!(json_str("\"日本語\""), "日本語");
 }
 
+// ---- where an error happened -------------------------------------------------
+
+/// A column is a count of characters, so a multi-byte character above the error moves it
+/// by one and not by its encoded length.
+///
+/// The byte offset stays what it was: the parser knows offsets, and line and column are a
+/// view of them.
+#[test]
+fn a_column_counts_characters_and_not_bytes() {
+    // `,` is the 10th character and the 12th byte: `é` and `ü` cost two each.
+    let err = json::Parser::parse(r#"{"é": "ü", "x": }"#).expect_err("`}` is not a value");
+    let at = err.at.as_ref().expect("the parser located it");
+    assert_eq!((at.line, at.col), (1, 10));
+    assert_eq!(err.pos, 11, "the byte offset is still the byte offset");
+}
+
+#[test]
+fn a_tab_is_one_column() {
+    // Two tabs then `1,`, so the `,` is the 4th character of its line. Any other tab
+    // policy would put it at 10.
+    let err = json::Parser::parse("[\n\t\t1,\n]").expect_err("a trailing comma is not valid");
+    let at = err.at.as_ref().expect("the parser located it");
+    assert_eq!((at.line, at.col), (2, 4));
+    assert_eq!(err.pos, 5, "the byte offset is still the byte offset");
+}
+
+/// The caret has to land under what the column names, which holds only if the padding
+/// expands a tab exactly as the quoted line above it does.
+#[test]
+fn the_caret_lines_up_under_a_tab_indented_line() {
+    let err = json::Parser::parse("[\n\t1 2\n]").expect_err("`2` is not a separator");
+    assert_eq!(
+        err.render(),
+        "expected ']', found `2` at 2:4\n  |\n2 |     1 2\n  |       ^"
+    );
+}
+
+#[test]
+fn an_error_that_was_never_located_still_says_where_it_was() {
+    let bare = pegen::runtime::ParseError::new("nothing located this", 42);
+    assert_eq!(bare.to_string(), "nothing located this at byte 42");
+    assert_eq!(bare.render(), bare.to_string(), "no line to quote, so no block");
+}
+
 #[test]
 fn a_bad_escape_is_refused_where_it_stands() {
     for (src, expected) in [
@@ -740,18 +784,18 @@ fn error_rules_are_inert_during_a_parse_that_succeeds() {
 fn an_error_rule_diagnoses_what_the_first_pass_could_not() {
     assert_eq!(
         errors_result("42").unwrap_err(),
-        "expected a name, found the number `42` at byte 0"
+        "expected a name, found the number `42` at 1:1"
     );
-    assert_eq!(errors_result("(hi").unwrap_err(), "`(` is never closed at byte 0");
+    assert_eq!(errors_result("(hi").unwrap_err(), "`(` is never closed at 1:1");
 }
 
 /// With nothing to say, the first pass's own report stands — a bad `(error)` rule must
 /// not be able to make a message worse (`PLAN.md` §6.2).
 #[test]
 fn an_undiagnosed_failure_falls_back_to_the_first_pass() {
-    assert_eq!(errors_result(")").unwrap_err(), "syntax error at byte 0");
-    // Byte 1, not 0: the fallback is where the first pass ran out, not where it started.
-    assert_eq!(errors_result("(42)").unwrap_err(), "syntax error at byte 1");
+    assert_eq!(errors_result(")").unwrap_err(), "syntax error at 1:1");
+    // Column 2, not 1: the fallback is where the first pass ran out, not where it started.
+    assert_eq!(errors_result("(42)").unwrap_err(), "syntax error at 1:2");
 }
 
 /// A grammar with no `(error)` rule gets the plain one-pass driver, so nothing pays for

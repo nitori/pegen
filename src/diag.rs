@@ -72,17 +72,20 @@ impl Diagnostic {
         if let Some(line) = source.lines().nth(self.span.start.line.saturating_sub(1) as usize) {
             let gutter = format!("{}", self.span.start.line);
             let pad = " ".repeat(gutter.len());
-            let line = line.replace('\t', "    ");
-            out.push_str(&format!("{pad} |\n{gutter} | {line}\n{pad} | "));
-
             let col = self.span.start.col.saturating_sub(1) as usize;
+            // A tab is one column, so the padding has to expand it exactly as the line
+            // above does or the caret drifts by three per tab.
+            let before: String = line.chars().take(col).collect();
+            let expand = |s: &str| s.replace('\t', "    ");
+            out.push_str(&format!("{pad} |\n{gutter} | {}\n{pad} | ", expand(line)));
+
             // Underline the span when it fits on one line, otherwise a single caret.
             let width = if self.span.end.line == self.span.start.line {
                 (self.span.end.col.saturating_sub(self.span.start.col) as usize).max(1)
             } else {
                 1
             };
-            out.push_str(&" ".repeat(col));
+            out.push_str(&" ".repeat(expand(&before).chars().count()));
             out.push_str(&"^".repeat(width));
             out.push('\n');
         }

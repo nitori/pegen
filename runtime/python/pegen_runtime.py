@@ -15,6 +15,11 @@ memoised, `self._memo` (a dict).
 
 import functools
 
+# What generated code expects of this file. Every parser pegen emits checks it, so a
+# runtime left behind by an upgrade says so at once instead of failing later at whatever
+# it happens to be missing. `src/runtime/mod.rs` declares the same number.
+RUNTIME_VERSION = 1
+
 # A token's kind is the index of its declared type, or one of these. Negative so they
 # cannot collide with a declared type's index.
 LITERAL = -1
@@ -225,6 +230,30 @@ def pretty(text, indent=4):
     return "".join(out)
 
 
+class Location:
+    """1-based line and column, and the line itself so an error can draw its own caret.
+
+    Columns count characters rather than bytes — what a reader counts, and what CPython's
+    `SyntaxError.offset` reports, so a tab is one column like anything else. `pos` is a
+    byte offset, which is why the source is measured here as bytes and decoded after.
+    """
+
+    __slots__ = ("line", "col", "text")
+
+    def __init__(self, source, pos):
+        # Either form, since `ParserState` already holds the source as bytes and the
+        # tokeniser still has the string it was handed.
+        raw = source if isinstance(source, bytes) else source.encode()
+        pos = min(pos, len(raw))
+        start = raw.rfind(b"\n", 0, pos) + 1
+        end = raw.find(b"\n", start)
+        if end < 0:
+            end = len(raw)
+        self.line = raw.count(b"\n", 0, start) + 1
+        self.col = len(raw[start:pos].decode("utf-8", "replace")) + 1
+        self.text = raw[start:end].decode("utf-8", "replace").rstrip("\r")
+
+
 class ParseError(Exception):
     """A hard failure: the parse cannot continue.
 
@@ -233,9 +262,34 @@ class ParseError(Exception):
     """
 
     def __init__(self, msg, pos):
-        super().__init__(f"{msg} at byte {pos}")
+        super().__init__(msg)
         self.msg = msg
         self.pos = pos
+        # Filled in wherever the source is in hand. The escape decoders raise with an
+        # offset and nothing else, so `tokenize` locates what comes back from them.
+        self.at = None
+
+    def locate(self, source):
+        self.at = Location(source, self.pos)
+        return self
+
+    def __str__(self):
+        if self.at is None:
+            return f"{self.msg} at byte {self.pos}"
+        return f"{self.msg} at {self.at.line}:{self.at.col}"
+
+    def render(self):
+        """With the offending line and a caret under it, the way the generator reports a
+        bad grammar. One line when the error was never located."""
+        if self.at is None:
+            return str(self)
+        # Expanded in the caret's padding too, so the two stay aligned whatever the
+        # terminal would have done with a tab.
+        pad = " " * len(str(self.at.line))
+        text = self.at.text.replace("\t", "    ")
+        prefix = self.at.text[: self.at.col - 1].replace("\t", "    ")
+        caret = "".join(" " for _ in prefix)
+        return f"{self}\n{pad} |\n{self.at.line} | {text}\n{pad} | {caret}^"
 
 
 class ParserState:
@@ -263,7 +317,7 @@ class ParserState:
 
     def raise_(self, msg, pos):
         """Fail the whole parse with a diagnosis, from an `(error)` rule's action."""
-        raise ParseError(msg, pos)
+        raise ParseError(msg, pos).locate(self.source)
 
     def raw(self, span):
         """The source an alternative matched, from the span the parser computed for it."""
@@ -315,7 +369,9 @@ class ParserState:
         """The hard failure a forced item (`&&e`) raises."""
         t = self.peek()
         found = "end of input" if t.kind == ENDMARKER else f"`{t.text}`"
-        return ParseError(f"expected {expected}, found {found}", self.byte_pos())
+        return ParseError(f"expected {expected}, found {found}", self.byte_pos()).locate(
+            self.source
+        )
 
     def trace(self, marker, rule, detail=""):
         import sys
@@ -615,6 +671,17 @@ def tokenize(source, table):
 
     With `layout` declared this also maintains an indent stack (Axis B) — an algorithm
     rather than a table, written by hand here and, identically, in `src/runtime/mod.rs`.
+    """
+    try:
+        return _scan(source, table)
+    except ParseError as e:
+        raise e.locate(source) from None
+
+
+def _scan(source, table):
+    """The scan proper. Split out only so that one handler above covers every way it can
+    fail, the escape decoders included — they see a token's text and an offset, never the
+    source a line and column are counted in.
     """
     out = []
     pos = 0  # index into `source`, which `re` and slicing use

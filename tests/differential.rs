@@ -241,6 +241,11 @@ for hexed in sys.argv[2:]:
         .arg(&module)
         .args(inputs.iter().map(|s| hex(s)))
         .env("PYTHONPATH", "runtime/python")
+        // Drop the working directory from `sys.path`, so only PYTHONPATH answers. A
+        // `pegen_runtime.py` written into the repository root — which `pegen runtime -t
+        // python` with no argument does — otherwise shadows the one under test, and the
+        // harness silently compares against a copy nobody is editing.
+        .env("PYTHONSAFEPATH", "1")
         // No `__pycache__`. Its validation is mtime-and-size, which is not reliable on a
         // Windows-backed mount — a stale cache once made this harness compare against a
         // runtime that was no longer on disk, and a test that can lie is worse than none.
@@ -480,6 +485,59 @@ fn a_generated_python_parser_runs_as_a_script() {
     assert!(!stderr.contains("Traceback"), "got: {stderr}");
 }
 
+/// The two runtimes describe themselves with one number, so a parser generated for either
+/// target rejects a stale runtime on the same terms.
+///
+/// Declared twice because neither file may import the other; this is what stops the pair
+/// drifting.
+#[test]
+fn the_runtimes_agree_on_their_version() {
+    let declared = format!("RUNTIME_VERSION = {}\n", pegen::runtime::RUNTIME_VERSION);
+    assert!(
+        python::RUNTIME.contains(&declared),
+        "the Python runtime does not declare {declared:?}"
+    );
+}
+
+/// A runtime an upgrade left behind must say so at the import, not later at whatever it
+/// turns out not to have — which is how a missing `ParseError.render` surfaced as an
+/// `AttributeError` inside the handler that was reporting a different error entirely.
+#[test]
+fn a_stale_python_runtime_is_refused_at_the_import() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        return; // no python3 to ask
+    }
+
+    let dir: PathBuf = Path::new(env!("CARGO_TARGET_TMPDIR")).join("stale");
+    std::fs::create_dir_all(&dir).expect("temp dir");
+
+    let older = python::RUNTIME.replacen(
+        &format!("RUNTIME_VERSION = {}", pegen::runtime::RUNTIME_VERSION),
+        "RUNTIME_VERSION = 0",
+        1,
+    );
+    assert_ne!(older, python::RUNTIME, "the version line was not found");
+    std::fs::write(dir.join(python::RUNTIME_FILE), &older).expect("write runtime");
+
+    let code = pegen::generate_python(include_str!("../grammar/json.peg"), &Default::default())
+        .expect("grammar should generate");
+    std::fs::write(dir.join("stale_parser.py"), &code).expect("write parser");
+
+    let out = Command::new("python3")
+        .arg("stale_parser.py")
+        .current_dir(&dir)
+        .env_remove("PYTHONPATH")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .output()
+        .expect("python3 runs");
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "a stale runtime should not load");
+    assert!(stderr.contains("ImportError"), "got: {stderr}");
+    assert!(stderr.contains("is version 0"), "got: {stderr}");
+    assert!(stderr.contains("pegen runtime -t python"), "no way out: {stderr}");
+}
+
 /// `pegen runtime -t python` has to emit everything the import needs, with the source
 /// tree nowhere in sight.
 ///
@@ -558,6 +616,7 @@ for hexed in sys.argv[3:]:
             .arg(indent.to_string())
             .args(JSON_CORPUS.iter().map(|s| hex(s)))
             .env("PYTHONPATH", "runtime/python")
+            .env("PYTHONSAFEPATH", "1")
             .env("PYTHONDONTWRITEBYTECODE", "1")
             .env("PYTHONIOENCODING", "utf-8")
             .output()
@@ -585,4 +644,90 @@ for hexed in sys.argv[3:]:
             assert_eq!(a, b, "backends indent {src:?} differently at {indent}");
         }
     }
+}
+
+/// Inputs whose rejection is what is being compared, chosen so the error is not on line
+/// one and not in column one — a line index and a column that were both wrong the same
+/// way would agree on anything simpler.
+///
+/// The multi-byte cases are the point: Python indexes strings by character and Rust by
+/// byte, so a column counted in the wrong unit passes every ASCII test here and fails
+/// only on these.
+const POSITION_CORPUS: &[&str] = &[
+    "[1,\n 2,\n 3",
+    "{\n  \"a\": 1,\n  \"b\": }\n}",
+    "[\n\t\t1,\n]",
+    "{\"é\": \"ü\", \"x\": }",
+    "[\n  \"日本語\", ]\n",
+    "[1, \"😀\" 2]",
+    "\"\\q\"",
+    "{\n\n\n",
+];
+
+/// Where an error happened, and the block that quotes it, have to agree between the two
+/// runtimes as exactly as the trees do — otherwise `line:col` is two conventions wearing
+/// one name.
+#[test]
+fn the_two_backends_report_the_same_position() {
+    // Hex, because a rendered error spans lines and carries tabs.
+    const DRIVER: &str = "\
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location('generated', sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+for hexed in sys.argv[2:]:
+    try:
+        m.Parser.parse(bytes.fromhex(hexed).decode())
+        out = 'parsed'
+    except Exception as e:
+        out = e.render()
+    print(out.encode().hex())
+";
+    let Some(module) = python_module("json", include_str!("../grammar/json.peg")) else {
+        return; // no python3 to ask
+    };
+
+    let hex = |s: &str| s.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+    let out = Command::new("python3")
+        .arg("-c")
+        .arg(DRIVER)
+        .arg(&module)
+        .args(POSITION_CORPUS.iter().map(|s| hex(s)))
+        .env("PYTHONPATH", "runtime/python")
+        .env("PYTHONSAFEPATH", "1")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .env("PYTHONIOENCODING", "utf-8")
+        .output()
+        .expect("python3 runs");
+    assert!(
+        out.status.success(),
+        "the generated Python parser failed to run:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let theirs: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|line| {
+            let bytes: Vec<u8> = (0..line.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&line[i..i + 2], 16).expect("hex"))
+                .collect();
+            String::from_utf8(bytes).expect("utf-8")
+        })
+        .collect();
+
+    let ours = rust_trees!(json, POSITION_CORPUS, |_p: &json::Parsed| "parsed".to_string());
+    assert_eq!(ours.len(), theirs.len(), "one result per input");
+    for ((src, a), b) in POSITION_CORPUS.iter().zip(&ours).zip(&theirs) {
+        // `rust_trees!` renders a failure as `!{e}`, which is the one-line form.
+        let a = match a.strip_prefix('!') {
+            Some(_) => json::Parser::parse(src).expect_err("it just failed").render(),
+            None => a.clone(),
+        };
+        assert_eq!(&a, b, "backends report {src:?} differently");
+    }
+    assert!(
+        ours.iter().filter(|r| r.starts_with('!')).count() >= 7,
+        "the corpus is meant to be rejections: {ours:?}"
+    );
 }
