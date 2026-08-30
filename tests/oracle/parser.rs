@@ -225,7 +225,7 @@ impl<'a> Parser<'a> {
     }
 
     /// `indents = python3`. A dialect name rather than a parameter list, because a name
-    /// has a reference implementation to be checked against (`tokenizer.md` §5).
+    /// has a reference implementation to be checked against (`PLAN.md` §3).
     fn indents_decl(&mut self, name: Span) -> Result<LexerEntry> {
         self.expect_op("=")?;
         let value = self.expect(TokKind::Name)?;

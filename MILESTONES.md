@@ -4,7 +4,7 @@ Live status. A milestone moves from **Open** to **Done** only when it is *fully*
 partial progress stays in Open, with a note. `PLAN.md` holds the design and the reasoning
 behind each of these; this file holds only where things stand.
 
-188 tests. Generated parsers have no dependencies.
+202 tests. Generated parsers have no dependencies.
 
 ## Done
 
@@ -28,6 +28,45 @@ behind each of these; this file holds only where things stand.
 | 10 | Port `python.gram`, differential-test against CPython's own AST | the real target |
 
 ### Notes (when Milestone is closed, remove the note)
+
+**Milestone 10, as far as it has been surveyed.** `var/cpython` is master (3.16.0a0), and
+`tests/fixtures/python.gram` is byte-identical to `Grammar/python.gram` there, so there is
+no drift to reconcile first.
+
+`pegen check` already accepts the whole grammar — 464 rules, 279 declared, 185 synthetic —
+so the front end covers the notation. Generation stops at the first real blocker:
+
+```
+error: rule `attr` is indirectly left-recursive
+  --> tests/fixtures/python.gram:585:1
+```
+
+`attr → name_or_attr → attr`, in the match-statement patterns. **This file lists indirect
+left recursion under "Smaller items" as refused**, and CPython's own generator implements
+it, so that entry has to become "required" — or `python.gram` gets rewritten, which throws
+away the one property that makes it worth testing against: it was written against someone
+else's implementation.
+
+Two more are visible without starting: `FSTRING_MIDDLE`/`TSTRING_MIDDLE` need the mode
+stack, and the 507 actions are CPython C API calls with 148 `invalid_` rules behind 150
+`RAISE_SYNTAX_ERROR` calls.
+
+The staging that keeps each failure legible:
+
+1. **Tokens alone**, diffed against Python's own `tokenize` module. The tokeniser is the
+   one part with no grammar checking it and it is hand-written per target, so a bug there
+   otherwise looks like a grammar bug across 2060 files. Delivers the mode stack.
+2. **Shapes, actions ignored.** No `ast { … }` block, so the port is structural and the
+   oracle is "accept iff `ast.parse` accepts". Where indirect left recursion gets settled.
+3. **The AST.** `Parser/Python.asdl` is 154 machine-readable lines — that is the
+   `ast { … }` block. Then the actions, diffed against `ast.parse` rendered into
+   `backend::dump`'s format.
+4. **Errors.** The `invalid_` rules as `(error)` rules, against CPython's messages.
+
+Use `ast.parse`, not `compile()`: a good share of `SyntaxError`s come from later stages
+that no grammar can be expected to reproduce. `Lib/` also holds 14 files with PEP 263
+coding declarations and `Lib/test/tokenizedata/` holds deliberately broken ones, so the
+harness must decide early whether pegen handles the declaration or skips those files.
 
 **Milestone 8.5 closed.** `pegen::meta::parse` is the parser pegen generates from
 `grammar/meta.peg`. The library no longer contains a hand-written grammar-file parser:
@@ -152,7 +191,7 @@ below as a class.
 **The lexer notation changed after M7.** Everything lexical now lives in one block:
 `tokens { … }` is a sub-block of `lexer { … }`, and `layout(tab = 8)` became
 `indents = python3` — a named dialect rather than a knob, because a name has a reference
-implementation to be checked against and a knob combination does not (`tokenizer.md` §5).
+implementation to be checked against and a knob combination does not (`PLAN.md` §3).
 Generated output was byte-identical across all six grammars, so that part was front-end
 only. `meta.peg` now declares its own `lexer { indents = python3 brackets = "()[]{}" }`,
 which is the configuration the bootstrap lexer has always hardcoded. Doing it before M8
@@ -176,7 +215,7 @@ than by comparing the two runtimes, which would pass on a shared mistake.
 | `(error)` rules | done at M9 |
 | Diagnostics the bootstrap parser has and `meta.peg` does not | open; one is now covered by an `(error)` rule and compared against the bootstrap. The rest — unknown dialect, duplicate lexer entry, unterminated block — are M8.5's list, and several are semantic checks that belong in `desugar` rather than in the grammar at all |
 | `error_at(binding, …)` — report at something other than the alternative's start | open; no consumer yet |
-| Indirect left recursion | open; refused — seed-and-grow does not cover it |
+| Indirect left recursion | open; was refused, and M10 makes it required — `python.gram` has a real cycle (`attr → name_or_attr → attr`) and CPython's generator handles it |
 | Second Rust backend built on macros | open; unblocked now the trait exists, and strictly optional |
 | `\b` in token patterns | open; the runtime would have to carry the preceding byte |
 | Lexer mode stack (Axis B's third mechanism) | open; **not** needed by `meta.peg` after all — a one-token `after` guard covers a regex literal, and a mode stack is only warranted where something must be *counted* or nested: f-strings, heredocs, a tag language switching modes at `<tagname` |
@@ -189,6 +228,6 @@ than by comparing the two runtimes, which would pass on a shared mistake.
 
 ## Open questions
 
-Tracked in `PLAN.md` §11. The live ones: which languages ship after Python, where the
+Tracked in `PLAN.md` §9. The live ones: which languages ship after Python, where the
 line between builtins and externs falls, Unicode identifier classes in the tokeniser, and
 whether incremental parsing is in scope at all.

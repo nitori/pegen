@@ -565,7 +565,7 @@ pub struct TokenTable {
 }
 
 /// What a string dialect resolves, as parameters rather than code, so a second dialect
-/// in the family is a different table and not a second algorithm (`tokenizer.md` §5).
+/// in the family is a different table and not a second algorithm (`PLAN.md` §3).
 pub struct Cook {
     /// `\<c>` and what it stands for.
     pub simple: &'static [(char, char)],

@@ -2,7 +2,7 @@
 //!
 //! A dialect is a *name*, not a bag of knobs, because a name has an oracle: "is `python3`
 //! right?" is answered by running CPython and comparing, where `tab = 8, dedent = exact`
-//! describes a language nobody ever specified. See `tokenizer.md` §5.
+//! describes a language nobody ever specified. See `PLAN.md` §3.
 //!
 //! What a name expands to is data, shared by every target, so adding a dialect within a
 //! family costs no runtime code.
