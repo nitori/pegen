@@ -192,6 +192,22 @@ const BLOCKS_CORPUS: &[&str] = &[
     "\n\n",
 ];
 
+/// Generate a Python parser for `grammar` and write it where python3 can import or run
+/// it. `None` when there is no python3 to ask, so the suite still runs without one.
+fn python_module(name: &str, grammar: &str) -> Option<PathBuf> {
+    if Command::new("python3").arg("--version").output().is_err() {
+        return None;
+    }
+    let opts = python::Options::default();
+    let code = pegen::generate_python(grammar, &opts).expect("grammar should generate");
+
+    let dir: PathBuf = Path::new(env!("CARGO_TARGET_TMPDIR")).join("differential");
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let module = dir.join(format!("{name}_parser.py"));
+    std::fs::write(&module, &code).expect("write generated parser");
+    Some(module)
+}
+
 /// Run the generated Python parser over `inputs`, returning one line each.
 ///
 /// `None` when there is no python3 to ask, so the suite still runs without one.
@@ -216,13 +232,7 @@ for hexed in sys.argv[2:]:
     except Exception as e:
         print('!' + str(e))
 ";
-    let opts = python::Options::default();
-    let code = pegen::generate_python(grammar, &opts).expect("grammar should generate");
-
-    let dir: PathBuf = Path::new(env!("CARGO_TARGET_TMPDIR")).join("differential");
-    std::fs::create_dir_all(&dir).expect("temp dir");
-    let module = dir.join(format!("{name}_parser.py"));
-    std::fs::write(&module, &code).expect("write generated parser");
+    let module = python_module(name, grammar)?;
 
     let hex = |s: &str| s.bytes().map(|b| format!("{b:02x}")).collect::<String>();
     let out = Command::new("python3")
@@ -405,4 +415,55 @@ fn the_corpora_cover_both_outcomes() {
             "no accepted input in the {name} corpus"
         );
     }
+}
+
+/// A generated Python module is also a runnable script.
+///
+/// Nothing else exercises the `__main__` block — the harness above imports the module, so
+/// the block is inert there, which is the point but also means it would rot unnoticed.
+#[test]
+fn a_generated_python_parser_runs_as_a_script() {
+    let Some(dir) = python_module("json", include_str!("../grammar/json.peg")) else {
+        return; // no python3 to ask
+    };
+
+    let run = |args: &[&str]| {
+        let out = Command::new("python3")
+            .arg(&dir)
+            .args(args)
+            .env("PYTHONPATH", "runtime/python")
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .env("PYTHONIOENCODING", "utf-8")
+            .output()
+            .expect("python3 runs");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).trim().to_string(),
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        )
+    };
+
+    // The argument is a path, as it is for every other parser anyone runs from a shell.
+    let doc = dir.with_file_name("script_input.json");
+    std::fs::write(&doc, "{\"a\": [1, true], \"é\": \"ü\"}").expect("write input");
+
+    let (ok, stdout, stderr) = run(&[doc.to_str().expect("utf-8 path")]);
+    assert!(ok, "a valid document should exit zero: {stderr}");
+    assert_eq!(
+        stdout,
+        r#"(Object members=[(Member key="a" value=(Array items=[(Num value="1") (Bool value=true)])) (Member key="é" value=(Str value="ü"))])"#
+    );
+
+    // A parse error is a message and a non-zero exit, not a traceback.
+    std::fs::write(&doc, "[1,").expect("write input");
+    let (ok, _, stderr) = run(&[doc.to_str().expect("utf-8 path")]);
+    assert!(!ok, "a malformed document should exit non-zero");
+    assert!(stderr.starts_with("error: "), "got: {stderr}");
+    assert!(!stderr.contains("Traceback"), "got: {stderr}");
+
+    // A path that is not there is a message too, not a traceback.
+    let (ok, _, stderr) = run(&["no-such-file.json"]);
+    assert!(!ok, "a missing file should exit non-zero");
+    assert!(stderr.starts_with("error: "), "got: {stderr}");
+    assert!(!stderr.contains("Traceback"), "got: {stderr}");
 }

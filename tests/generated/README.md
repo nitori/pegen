@@ -1,7 +1,7 @@
 # Generated parsers — committed on purpose
 
-These files are produced by `pegen gen-rust`. They are checked in rather than gitignored,
-for two reasons.
+These files are produced by `pegen <grammar> -t rust`. They are checked in rather than
+gitignored, for two reasons.
 
 **The tests would not compile without them.** `tests/codegen.rs` uses `include!` so that
 rustc compiles the generated code and the tests actually *run* it — a golden-file
@@ -32,19 +32,22 @@ generic `Node` tree — which keeps that path compiled too.
 To refresh after changing the emitter or a grammar:
 
 ```sh
-cargo run -- gen-rust grammar/json.peg > tests/generated/json_parser.rs
-cargo run -- gen-rust grammar/expr.peg > tests/generated/expr_parser.rs
-cargo run -- gen-rust grammar/calc.peg > tests/generated/calc_parser.rs
-cargo run -- gen-rust grammar/blocks.peg > tests/generated/blocks_parser.rs
-cargo run -- gen-rust --trace grammar/calc.peg > tests/generated/calc_traced_parser.rs
-cargo run -- gen-rust tests/fixtures/actions.peg > tests/generated/actions_parser.rs
-cargo run -- gen-rust grammar/meta.peg > tests/generated/meta_parser.rs
-cargo run -- gen-rust tests/fixtures/errors.peg > tests/generated/errors_parser.rs
+cargo run -- grammar/json.peg -t rust -o tests/generated/json_parser.rs
+cargo run -- grammar/expr.peg -t rust -o tests/generated/expr_parser.rs
+cargo run -- grammar/calc.peg -t rust -o tests/generated/calc_parser.rs
+cargo run -- grammar/blocks.peg -t rust -o tests/generated/blocks_parser.rs
+cargo run -- grammar/meta.peg -t rust -o tests/generated/meta_parser.rs
+cargo run -- tests/fixtures/actions.peg -t rust -o tests/generated/actions_parser.rs
+cargo run -- tests/fixtures/errors.peg -t rust -o tests/generated/errors_parser.rs
+cargo run -- grammar/calc.peg --trace -t rust -o tests/generated/calc_traced_parser.rs
 ```
 
 `src/meta/generated.rs` is the same parser again, generated with `crate::runtime` and
 compiled into the library — it is what `pegen::meta::parse` runs. Regenerate it with
-`cargo run -- gen-rust --runtime crate::runtime grammar/meta.peg > src/meta/generated.rs`.
+
+```sh
+cargo run -- grammar/meta.peg -t rust --runtime crate::runtime -o src/meta/generated.rs
+```
 
 `meta_parser.rs` is the milestone 8 one: a parser for grammar files, generated from the
 grammar of grammar files. The bootstrap in `src/meta` stays, as the independent oracle

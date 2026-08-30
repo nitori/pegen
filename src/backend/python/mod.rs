@@ -222,6 +222,33 @@ class {name}:
         )
     }
 
+    /// A generated module is also a script, which a generated Rust file cannot be. The
+    /// import is inside the block so that using this as a library costs nothing.
+    fn epilogue(&self) -> String {
+        let render = match self.typed {
+            true => "dump",
+            false => "sexp",
+        };
+        format!(
+            "
+
+if __name__ == \"__main__\":
+    import sys
+
+    try:
+        if len(sys.argv) > 1:
+            with open(sys.argv[1], \"rb\") as _f:
+                _src = _f.read().decode(\"utf-8\")
+        else:
+            _src = sys.stdin.buffer.read().decode(\"utf-8\")
+        print(Parser.parse(_src).{render}())
+    except (OSError, UnicodeError, ParseError) as _e:
+        print(f\"error: {{_e}}\", file=sys.stderr)
+        raise SystemExit(1)
+"
+        )
+    }
+
     fn token_tables(&self, t: &Tokens<String>, literals: &[&str]) -> String {
         let names = t.names.iter().map(|n| py_str(n)).collect::<Vec<_>>().join(", ");
         let literals = literals.iter().map(|l| py_str(l)).collect::<Vec<_>>().join(", ");
@@ -515,6 +542,15 @@ pub fn py_str(s: &str) -> String {
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 || c as u32 == 0x7f => {
                 let _ = write!(out, "\\x{:02x}", c as u32);
+            }
+            // Escaped rather than emitted, so the file is pure ASCII: it carries no
+            // encoding declaration, and a resolved Unicode class puts thousands of these
+            // in a token pattern.
+            c if !c.is_ascii() && (c as u32) <= 0xffff => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c if !c.is_ascii() => {
+                let _ = write!(out, "\\U{:08x}", c as u32);
             }
             c => out.push(c),
         }

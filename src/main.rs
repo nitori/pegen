@@ -1,73 +1,83 @@
 //! CLI for the generator.
+//!
+//! Generating a parser is the whole point of the tool, so it is the bare form:
+//! `pegen grammar.peg -t python`. The rest are subcommands because they exist to inspect
+//! the pipeline rather than to produce anything.
 
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const USAGE: &str = "\
-pegen — a language-agnostic PEG parser generator
+use clap::{Parser, Subcommand, ValueEnum};
 
-usage:
-    pegen check <grammar.peg>      parse and desugar, reporting any errors
-    pegen dump-cst <grammar.peg>   print the surface syntax tree
-    pegen dump-ir <grammar.peg>    print the flat, desugared IR
-    pegen stats <grammar.peg>      summarise rule and alternative counts
-    pegen gen-rust <grammar.peg>   generate a Rust parser on stdout
-    pegen gen-python <grammar.peg> generate a Python parser on stdout
+#[derive(Parser)]
+#[command(
+    name = "pegen",
+    version,
+    about = "A language-agnostic PEG parser generator",
+    // Without this, `pegen check foo.peg` would also try to read `check` as a grammar.
+    args_conflicts_with_subcommands = true,
+    subcommand_negates_reqs = true
+)]
+struct Cli {
+    /// The grammar to generate a parser from.
+    #[arg(value_name = "GRAMMAR.peg", required = true)]
+    grammar: Option<PathBuf>,
 
-options:
-    --trace                        emit tracing calls in the generated parser
-    --runtime <path>               where the generated parser imports its runtime from
-                                   (default `pegen::runtime`; `crate::runtime` for a
-                                   parser compiled into this library)
-";
+    /// Language to generate a parser in.
+    #[arg(short, long, value_enum, required = true)]
+    target: Option<Target>,
+
+    /// Write the parser here instead of to stdout.
+    #[arg(short, long, value_name = "FILE")]
+    output: Option<PathBuf>,
+
+    #[command(flatten)]
+    opts: GenOpts,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(clap::Args)]
+struct GenOpts {
+    /// Emit tracing calls in the generated parser.
+    #[arg(long)]
+    trace: bool,
+
+    /// Where the generated parser imports its runtime from. The default suits a parser
+    /// used as a library; `crate::runtime` suits one compiled into pegen itself.
+    #[arg(long, value_name = "PATH")]
+    runtime: Option<String>,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Target {
+    Rust,
+    Python,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Parse and desugar, reporting any errors.
+    Check { grammar: PathBuf },
+    /// Print the surface syntax tree.
+    DumpCst { grammar: PathBuf },
+    /// Print the flat, desugared IR.
+    DumpIr { grammar: PathBuf },
+    /// Summarise rule and alternative counts.
+    Stats { grammar: PathBuf },
+}
 
 fn main() -> ExitCode {
-    let all: Vec<String> = std::env::args().skip(1).collect();
-    let trace = all.iter().any(|a| a == "--trace");
-    let runtime = match all.iter().position(|a| a == "--runtime") {
-        Some(i) => match all.get(i + 1) {
-            Some(v) => v.clone(),
-            None => {
-                eprintln!("error: --runtime needs a path");
-                return ExitCode::FAILURE;
-            }
-        },
-        None => pegen::backend::rust::Options::default().runtime,
-    };
-    // The value of `--runtime` is not a positional argument.
-    let mut positional: Vec<&String> = Vec::new();
-    let mut skip = false;
-    for a in &all {
-        if skip {
-            skip = false;
-            continue;
-        }
-        if a == "--runtime" {
-            skip = true;
-        } else if !a.starts_with("--") {
-            positional.push(a);
-        }
-    }
-    let (cmd, path) = match positional.as_slice() {
-        [cmd, path] => (cmd.as_str(), path.as_str()),
-        _ => {
-            eprint!("{USAGE}");
-            return ExitCode::FAILURE;
-        }
+    let cli = Cli::parse();
+
+    let result = match &cli.command {
+        Some(cmd) => inspect(cmd),
+        None => generate(&cli),
     };
 
-    let source = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("error: cannot read {path}: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    match run(cmd, path, &source, trace, &runtime) {
-        Ok(out) => {
-            print!("{out}");
-            ExitCode::SUCCESS
-        }
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
             eprint!("{msg}");
             ExitCode::FAILURE
@@ -75,54 +85,71 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cmd: &str, path: &str, source: &str, trace: bool, runtime: &str) -> Result<String, String> {
-    let render = |d: pegen::Diagnostic| d.render(path, source);
+fn read(path: &Path) -> Result<String, String> {
+    std::fs::read_to_string(path)
+        .map_err(|e| format!("error: cannot read {}: {e}\n", path.display()))
+}
 
-    match cmd {
-        "check" => {
-            let ir = pegen::compile(source).map_err(render)?;
-            Ok(format!(
+fn generate(cli: &Cli) -> Result<(), String> {
+    let path = cli.grammar.as_deref().expect("clap requires it");
+    let source = read(path)?;
+    let render = |d: pegen::Diagnostic| d.render(&path.display().to_string(), &source);
+
+    let trace = cli.opts.trace;
+    let out = match cli.target.expect("clap requires it") {
+        Target::Rust => {
+            let mut opts = pegen::backend::rust::Options { trace, ..Default::default() };
+            if let Some(rt) = &cli.opts.runtime {
+                opts.runtime = rt.clone();
+            }
+            pegen::generate_rust(&source, &opts).map_err(render)?
+        }
+        Target::Python => {
+            let mut opts = pegen::backend::python::Options { trace, ..Default::default() };
+            if let Some(rt) = &cli.opts.runtime {
+                opts.runtime = rt.clone();
+            }
+            pegen::generate_python(&source, &opts).map_err(render)?
+        }
+    };
+
+    match &cli.output {
+        None => print!("{out}"),
+        Some(to) => std::fs::write(to, out)
+            .map_err(|e| format!("error: cannot write {}: {e}\n", to.display()))?,
+    }
+    Ok(())
+}
+
+fn inspect(cmd: &Command) -> Result<(), String> {
+    let path = match cmd {
+        Command::Check { grammar }
+        | Command::DumpCst { grammar }
+        | Command::DumpIr { grammar }
+        | Command::Stats { grammar } => grammar,
+    };
+    let source = read(path)?;
+    let render = |d: pegen::Diagnostic| d.render(&path.display().to_string(), &source);
+
+    let out = match cmd {
+        Command::Check { .. } => {
+            let ir = pegen::compile(&source).map_err(render)?;
+            format!(
                 "ok: {} rules ({} declared, {} synthetic)\n",
                 ir.rules.len(),
                 ir.declared().count(),
                 ir.synthetic().count(),
-            ))
+            )
         }
-
-        "dump-cst" => {
-            let cst = pegen::meta::parse(source).map_err(render)?;
-            Ok(format!("{cst:#?}\n"))
+        Command::DumpCst { .. } => {
+            let cst = pegen::meta::parse(&source).map_err(render)?;
+            format!("{cst:#?}\n")
         }
-
-        "dump-ir" => {
-            let ir = pegen::compile(source).map_err(render)?;
-            Ok(ir.dump())
-        }
-
-        "stats" => {
-            let ir = pegen::compile(source).map_err(render)?;
-            Ok(stats(&ir))
-        }
-
-        "gen-rust" => {
-            let opts = pegen::backend::rust::Options {
-                trace,
-                runtime: runtime.to_string(),
-                ..Default::default()
-            };
-            pegen::generate_rust(source, &opts).map_err(render)
-        }
-
-        "gen-python" => {
-            let opts = pegen::backend::python::Options {
-                trace,
-                ..Default::default()
-            };
-            pegen::generate_python(source, &opts).map_err(render)
-        }
-
-        other => Err(format!("error: unknown command `{other}`\n\n{USAGE}")),
-    }
+        Command::DumpIr { .. } => pegen::compile(&source).map_err(render)?.dump(),
+        Command::Stats { .. } => stats(&pegen::compile(&source).map_err(render)?),
+    };
+    print!("{out}");
+    Ok(())
 }
 
 fn stats(ir: &pegen::Ir) -> String {

@@ -256,6 +256,12 @@ pub trait Backend: Actions + Declarations {
 
     fn token_tables(&self, tokens: &Tokens<Self::Pattern>, literals: &[&str]) -> String;
 
+    /// Emitted after everything else. Empty for a target whose output is only ever a
+    /// library; a Python module is also a script, and can say so.
+    fn epilogue(&self) -> String {
+        String::new()
+    }
+
     // ---- rules
 
     /// Down to the opening of the body, including any wrapper the decorators need.

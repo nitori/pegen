@@ -98,6 +98,7 @@ impl<'a, B: Backend> Emit<'a, B> {
         let literals = tokens::punctuation_literals(self.ir);
         self.out
             .push_str(&self.b.token_tables(&self.tokens, &literals));
+        self.out.push_str(&self.b.epilogue());
         Ok(self.out)
     }
 

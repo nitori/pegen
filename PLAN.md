@@ -824,9 +824,9 @@ propagate the second channel automatically. In Rust, `?` does it for free and ma
 omission unrepresentable.
 
 **Tracing is emitted from M2, behind a generator flag.**
-`pegen gen-rust --trace` emits the wrappers; without it they are absent entirely, not
-compiled out. Originally a cargo feature, changed at M5: `cfg`/features are a Rust
-mechanism, and every other target would need its own equivalent, whereas a generator flag
+`pegen <grammar> -t rust --trace` emits the wrappers; without it they are absent
+entirely, not compiled out. Originally a cargo feature, changed at M5: `cfg`/features are
+a Rust mechanism, and every other target would need its own equivalent, whereas a flag
 is the same switch everywhere. It also keeps the default output at one function per rule
 — a rule only splits into `X`/`X_body` when something genuinely wraps it, which makes the
 split a signal that the rule is memoised. Tracing is the prerequisite for the Part 4
