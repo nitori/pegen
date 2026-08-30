@@ -7,7 +7,7 @@
   "tags": ["parser", "peg", "codegen"],
 
   "unicode": "héllo wörld ☃ 😀 日本語",
-  "escapes": "quote:\" backslash:\\ newline:\n tab:\t codepoint:☺",
+  "escapes": "quote:\" backslash:\\ newline:\n tab:\t codepoint:\u263a pair:\ud83d\ude00",
 
   "numbers": [0, -1, 1.5, -2.25, 2e10, -3.5e-2, 1E+3, 0.0],
 
