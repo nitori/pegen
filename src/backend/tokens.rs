@@ -45,6 +45,10 @@ pub struct Tokens<P> {
     /// `(index into names, escapes to resolve)` for token types whose text has a value
     /// distinct from its match.
     pub cook: Vec<(usize, crate::dialect::Cook)>,
+    /// `(index into names, texts the preceding token may have had)`. A guarded type is
+    /// skipped where the guard does not hold, which is how one character can be a
+    /// pattern in one position and an operator in another.
+    pub after: Vec<(usize, Vec<String>)>,
 }
 
 impl<P> Tokens<P> {
@@ -57,6 +61,7 @@ impl<P> Tokens<P> {
             layout: None,
             brackets: ir.lexer.brackets.clone(),
             cook: Vec::new(),
+            after: Vec::new(),
         };
         let fallback = ir.rule(ir.start).span;
 
@@ -75,6 +80,9 @@ impl<P> Tokens<P> {
                     .iter()
                     .map(|p| compile(&p.regex, &p.flags, p.span))
                     .collect::<Result<Vec<_>>>()?;
+                if !def.after.is_empty() {
+                    t.after.push((t.names.len(), def.after.clone()));
+                }
                 t.add(&def.name, built);
             }
         }
@@ -140,6 +148,23 @@ impl<P> Tokens<P> {
 /// Longest first, so the tokeniser's first match is the greediest and `**` is one token
 /// rather than two. Alphanumeric literals are excluded: they arrive as identifiers, and
 /// matching them here would split `truthy` into `true` + `thy`.
+/// The declared patterns, compiled once.
+///
+/// Once, rather than once per literal: a negated Unicode class is expensive to build and
+/// the automaton does not depend on which literal is asked about. Doing it the other way
+/// round took `meta.peg` from under a second to nearly two minutes.
+///
+/// A guarded type is excluded — it is not offered in every position, so it cannot stand
+/// in for a literal that is.
+fn declared_automata(ir: &Ir) -> Vec<crate::regex::Dfa> {
+    ir.tokens
+        .iter()
+        .filter(|d| !d.is_skip() && d.after.is_empty())
+        .flat_map(|d| d.patterns.iter())
+        .filter_map(|p| crate::regex::build(&p.regex, &p.flags, p.span).ok())
+        .collect()
+}
+
 pub fn punctuation_literals(ir: &Ir) -> Vec<&str> {
     let mut lits: Vec<&str> = Vec::new();
     for rule in &ir.rules {
@@ -153,6 +178,14 @@ pub fn punctuation_literals(ir: &Ir) -> Vec<&str> {
     lits.retain(|l| {
         !l.is_empty() && !l.chars().next().unwrap().is_alphanumeric() && !l.starts_with('_')
     });
+
+    // Punctuation a declared type already matches in full needs no literal entry: it
+    // arrives as that type, and `expect_literal` matches by text whatever the kind. That
+    // is what lets `meta.peg` write both `'='` and `a=OP` for the same token — otherwise
+    // quoting a character anywhere in a grammar would quietly remove it from the type
+    // that describes it.
+    let covered = declared_automata(ir);
+    lits.retain(|l| !covered.iter().any(|dfa| dfa.find(l) == Some(l.len())));
     lits.sort_unstable();
     lits.dedup();
     lits.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()));

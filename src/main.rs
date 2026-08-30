@@ -15,13 +15,39 @@ usage:
 
 options:
     --trace                        emit tracing calls in the generated parser
+    --runtime <path>               where the generated parser imports its runtime from
+                                   (default `pegen::runtime`; `crate::runtime` for a
+                                   parser compiled into this library)
 ";
 
 fn main() -> ExitCode {
     let all: Vec<String> = std::env::args().skip(1).collect();
     let trace = all.iter().any(|a| a == "--trace");
-    let args: Vec<&String> = all.iter().filter(|a| !a.starts_with("--")).collect();
-    let (cmd, path) = match args.as_slice() {
+    let runtime = match all.iter().position(|a| a == "--runtime") {
+        Some(i) => match all.get(i + 1) {
+            Some(v) => v.clone(),
+            None => {
+                eprintln!("error: --runtime needs a path");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => pegen::backend::rust::Options::default().runtime,
+    };
+    // The value of `--runtime` is not a positional argument.
+    let mut positional: Vec<&String> = Vec::new();
+    let mut skip = false;
+    for a in &all {
+        if skip {
+            skip = false;
+            continue;
+        }
+        if a == "--runtime" {
+            skip = true;
+        } else if !a.starts_with("--") {
+            positional.push(a);
+        }
+    }
+    let (cmd, path) = match positional.as_slice() {
         [cmd, path] => (cmd.as_str(), path.as_str()),
         _ => {
             eprint!("{USAGE}");
@@ -37,7 +63,7 @@ fn main() -> ExitCode {
         }
     };
 
-    match run(cmd, path, &source, trace) {
+    match run(cmd, path, &source, trace, &runtime) {
         Ok(out) => {
             print!("{out}");
             ExitCode::SUCCESS
@@ -49,7 +75,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cmd: &str, path: &str, source: &str, trace: bool) -> Result<String, String> {
+fn run(cmd: &str, path: &str, source: &str, trace: bool, runtime: &str) -> Result<String, String> {
     let render = |d: pegen::Diagnostic| d.render(path, source);
 
     match cmd {
@@ -81,6 +107,7 @@ fn run(cmd: &str, path: &str, source: &str, trace: bool) -> Result<String, Strin
         "gen-rust" => {
             let opts = pegen::backend::rust::Options {
                 trace,
+                runtime: runtime.to_string(),
                 ..Default::default()
             };
             pegen::generate_rust(source, &opts).map_err(render)

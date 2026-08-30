@@ -37,6 +37,9 @@ mod json {
 mod actions {
     include!("generated/actions_parser.rs");
 }
+mod errors {
+    include!("generated/errors_parser.rs");
+}
 mod blocks {
     include!("generated/blocks_parser.rs");
 }
@@ -142,6 +145,18 @@ const ACTIONS_CORPUS: &[&str] = &[
     // `flatten` — a list of lists of items becomes one list.
     "group { let a = 1 let b = 2 }",
     "group { }",
+    // `None()` — an optional field left deliberately absent, against the same field
+    // supplied. Both targets must render the absence the same way.
+    "maybe 1",
+    "maybe",
+    // `raw()` — the source the alternative matched, which both targets have to slice out
+    // of their own copy of it rather than rebuild from tokens.
+    "let x = quote(a->b)",
+    "let x = quote(a  +   b)",
+    "let x = quote(a.b.c)",
+    // Multi-byte text ahead of the capture, so a byte offset used as a character index
+    // would land in the wrong place in Python and nowhere in Rust.
+    "let héllo = quote(a->b)",
     // `~` commits: once `call` is seen, a malformed call is an error rather than a
     // backtrack into `atom`.
     "let x = call",
@@ -303,6 +318,34 @@ fn the_two_backends_agree_on_nested_nodes_and_string_escapes() {
         include_str!("../grammar/json.peg"),
         "json",
         JSON_CORPUS,
+        ours,
+    );
+}
+
+/// `(error)` rules and the two-pass driver. The *messages* have to agree, not only the
+/// trees — an error rule whose diagnosis differed between targets would be a grammar
+/// meaning two things.
+const ERRORS_CORPUS: &[&str] = &[
+    // Parses, and must: the first alternative is an `(error)` rule matching the same
+    // input, so a target that failed to gate it would reject these.
+    "hi",
+    "(hi)",
+    // Diagnosed by an `(error)` rule, message and position both.
+    "42",
+    "(hi",
+    // Nothing to diagnose, so the first pass's report stands.
+    "",
+    ")",
+    "(42)",
+];
+
+#[test]
+fn the_two_backends_agree_on_error_recovery() {
+    let ours = rust_trees!(errors, ERRORS_CORPUS, |p: &errors::Parsed| p.dump());
+    agree(
+        include_str!("fixtures/errors.peg"),
+        "errors",
+        ERRORS_CORPUS,
         ours,
     );
 }

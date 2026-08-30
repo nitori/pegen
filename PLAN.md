@@ -196,6 +196,26 @@ matching *strategy* rather than a language), `(a*)*` (harmless to a DFA, catastr
 a backtracking engine a target might use), and repeat counts above 256. None is needed to
 describe a token.
 
+#### One token of lookbehind, which is not a mode
+
+Some types are only themselves in some positions. A `/` starts a regex literal directly
+after `=` or `|` and is an operator everywhere else — the rule `src/meta/lexer.rs` needs,
+and the rule JavaScript needs to tell a regex from a division.
+
+```
+REGEX = /\/(?:[^\/\\\n]|\\.)*\/[A-Za-z]*/ after '=' | '|'
+```
+
+This was mistaken for the mode stack's job for a long time. It is not: nothing is pushed
+or nested, and the decision is a glance at the previous token. Guards belong to Axis A
+because they cost one table column and one comparison, where a mode stack costs a
+hand-written state machine per target. Keep the mode stack for what genuinely nests —
+f-strings, heredocs, tag languages.
+
+A guarded type is tried **ahead of the punctuation literals**, because the guard exists to
+say that here a character is not the operator it usually spells: `'@'` is a literal in
+`meta.peg`, and trying literals first would mean `@re@` never lexed as a pattern.
+
 #### A pattern says where a token ends, not what it means
 
 A regex can match `"a\nb"` — an escaped quote never terminates it, since `\\.` consumes
@@ -237,10 +257,11 @@ block opener is required (`:` in Python) or inferred (YAML), and the tab policy.
 #### As built at milestone 7
 
 `indents` and `brackets` only; the mode stack is deferred until a grammar in the tree
-needs it, on the same reasoning §8 gives for the backend trait. Its consumers are nearer
-than this section first assumed, though: besides f-strings and heredocs, `meta.peg` needs
-it at milestone 8 for a regex literal recognised only after `=` or `|`, and any tag
-language needs it to switch modes at `<tagname`.
+needs it, on the same reasoning §8 gives for the backend trait. `meta.peg` looked like the
+consumer that would force it, and was not: a regex literal recognised only after `=` or
+`|` is one token of lookbehind, which the guard above covers. What still wants a mode
+stack is what genuinely nests — f-strings, heredocs, a tag language switching at
+`<tagname`.
 
 A grammar declares them in a `lexer { … }` block, which owns everything lexical — the
 stateful dialects and the patterns they run beside:
@@ -315,11 +336,19 @@ Provided natively:
   become unreadable)
 - list literal `[a]`, concat `++`, cons `::`, `flatten`
 - field projection over lists `a.[field]`
-- optional defaulting `??`
+- optional defaulting `??`, and `None()` for an optional deliberately absent
 - token access `t.text`, `t.value`
+- `raw()` — the **source text** the alternative matched, spacing and all
 - **source spans are implicit** — the `EXTRA` macro appears in 129 of 257 actions and is
   pure noise. The generator attaches spans automatically from the alternative's first and
   last consumed token. Never written by hand.
+
+`raw()` exists because a token stream is not a source text and cannot be turned back into
+one. Rebuilding a region by joining token texts turns `->` into `- >` and collapses the
+spacing an author chose — fine for a whitespace-insensitive DSL, fatal for an action body
+carried through to a target language verbatim. It is the same implicit span the previous
+point describes, read out of the source the parser was given, which is why it takes no
+arguments.
 
 ### As built at milestone 4
 
@@ -501,8 +530,22 @@ rule gating), the action DSL (a portable diagnostic vocabulary replacing
 
 pegen marks these rules with an explicit `(error)` flag rather than CPython's `invalid_*`
 name prefix, which a grammar can collide with by accident (`invalid_escape`) and which
-bakes one language's naming habits into the notation. The backend refuses `(error)` rules
-until the gating exists, since ungated they would run in the normal pass.
+bakes one language's naming habits into the notation.
+
+#### As built at milestone 9
+
+A rule flagged `(error)` returns immediately unless `ParserState::error_rules_enabled` is
+set — named for what it means rather than for which pass it happens to be. The entry point
+runs the two passes and applies the rule above: the second pass's diagnosis wins if it has
+one, and otherwise the first pass's report stands, taken from the furthest the cursor
+reached rather than from where it stopped. It is emitted only for a grammar that has an
+`(error)` rule, so nothing pays for a feature it does not use.
+
+The vocabulary is one function: `error("…")` reports and abandons the parse, at the
+alternative's span. `++` joins strings as well as lists, so a diagnosis can quote the
+input. Both are deliberately less than CPython's `RAISE_SYNTAX_ERROR_*` family —
+`error_at`, to point somewhere other than the alternative's start, waits for a grammar
+that needs it.
 
 ### 6.3 Left recursion has limits
 
@@ -846,9 +889,15 @@ semantics (parsed at M1, implemented later).
 **Status lives in `MILESTONES.md`**, not here — one table, so the two cannot disagree.
 What follows is why two of them are worth the trouble.
 
-Milestone 8 is worth taking seriously for the same reason Part 7 gives: it is the
-forcing function that proves the notation is expressive enough, and it makes the
-grammar-file parser stop being special.
+Milestone 8 was worth taking seriously for the same reason Part 7 gives: it is the
+forcing function that proves the notation is expressive enough. It behaved like one. What
+it forced was not the mechanism anyone expected — it was that the CST had been quietly
+*interpreting* rather than recording, and no grammar can describe a tree whose contents
+depend on a hand-written reading of the source. Moving every one of those readings into
+desugaring is what made `meta.peg` expressible, and it cost no new notation.
+
+It also found a codegen bug nothing else could: `meta.peg` is the first grammar with a
+rule whose name contains `_p`, which the Rust backend was substituting for `self`.
 
 Milestone 10 is the honest acceptance test — `python.gram` is the most demanding PEG
 grammar in existence, and CPython's `ast` module gives a ground-truth AST to diff

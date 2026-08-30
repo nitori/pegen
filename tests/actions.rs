@@ -77,7 +77,7 @@ fn cardinality_markers_become_list_and_optional_types() {
         "ast { t = T(expr* many, expr? maybe, expr one)\n expr = E }\nstart: NAME\n",
     )
     .unwrap();
-    let schema = Schema::build(&cst.ast).unwrap();
+    let schema = Schema::build(&cst.ast()).unwrap();
     let t = schema.variant("T").unwrap().1;
 
     let node = || Ty::Node("expr".into());
@@ -133,7 +133,7 @@ fn the_python_grammar_still_compiles() {
 fn action_expr(body: &str) -> Expr {
     let src = format!("{HEAD}{body}{TAIL}");
     let cst = pegen::meta::parse(&src).expect("parses");
-    cst.rules[0].alts[0].action.clone().expect("has an action").expr.expect("is parsed")
+    cst.rules()[0].alts[0].action.clone().expect("has an action").expr.expect("is parsed")
 }
 
 #[test]
@@ -464,7 +464,7 @@ fn schema_build_is_reachable_on_its_own() {
     // back to the surface tree.
     let cst = pegen::meta::parse("ast { a = A(string s) }\nstart[a]: x=NAME { A(s: x.text) }\n")
         .unwrap();
-    let schema = Schema::build(&cst.ast).unwrap();
+    let schema = Schema::build(&cst.ast()).unwrap();
     assert_eq!(schema.decls.len(), 1);
     assert!(schema.variant("A").is_some());
     assert!(schema.variant("B").is_none());

@@ -38,11 +38,25 @@ cargo run -- gen-rust grammar/calc.peg > tests/generated/calc_parser.rs
 cargo run -- gen-rust grammar/blocks.peg > tests/generated/blocks_parser.rs
 cargo run -- gen-rust --trace grammar/calc.peg > tests/generated/calc_traced_parser.rs
 cargo run -- gen-rust tests/fixtures/actions.peg > tests/generated/actions_parser.rs
+cargo run -- gen-rust grammar/meta.peg > tests/generated/meta_parser.rs
+cargo run -- gen-rust tests/fixtures/errors.peg > tests/generated/errors_parser.rs
 ```
+
+`src/meta/generated.rs` is the same parser again, generated with `crate::runtime` and
+compiled into the library — it is what `pegen::meta::parse` runs. Regenerate it with
+`cargo run -- gen-rust --runtime crate::runtime grammar/meta.peg > src/meta/generated.rs`.
+
+`meta_parser.rs` is the milestone 8 one: a parser for grammar files, generated from the
+grammar of grammar files. The bootstrap in `src/meta` stays, as the independent oracle
+`the_generated_meta_parser_matches_the_bootstrap` checks against — a generated parser that
+agreed only with itself would prove nothing. That test parses every grammar here with both
+and compares the trees, `meta.peg` included, which is the parser reading its own source.
 
 `blocks_parser.rs` is the only one whose tokeniser is stateful: `blocks.peg` declares
 `indents` and `brackets`, so it is what compiles and runs the indent-stack path.
 `json_parser.rs` is the only one that cooks, since `json.peg` declares `strings = json`.
+`errors_parser.rs` is the only one with `(error)` rules, so it is what compiles and runs
+the two-pass driver.
 
 `.gitattributes` marks them `linguist-generated -diff`, so they collapse in review and do
 not skew language statistics.

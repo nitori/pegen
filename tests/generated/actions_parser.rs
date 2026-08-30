@@ -29,16 +29,19 @@ impl rt::HasState for Parser {
 // `non_snake_case` is allowed because synthetic rules are named `_loop0_1`, which becomes
 // the method `r__loop0_1`. Keeping the double underscore preserves the correspondence to
 // the IR — and to CPython's naming — which is worth more than satisfying the lint.
-#[allow(dead_code, unused_variables, unused_labels, non_snake_case, clippy::all)]
+// `unreachable_code` is for `error(…)`: the action diverges, so the `Ok(Some(…))`
+// around it is never reached — which is the point.
+#[allow(dead_code, unused_variables, unused_labels, unused_braces, unused_parens,
+        unreachable_code, non_snake_case, clippy::all)]
 impl Parser {
-    pub fn new(tokens: Vec<pegen::runtime::Token>) -> Self {
-        Parser { s: ParserState::new(tokens), ast: Ast::default() }
+    pub fn new(source: &str, tokens: Vec<pegen::runtime::Token>) -> Self {
+        Parser { s: ParserState::new(source, tokens), ast: Ast::default() }
     }
 
     /// Parse `source`, returning the tree the start rule produced.
     pub fn parse(source: &str) -> Result<Parsed, ParseError> {
         let tokens = tokenize(source, &TABLE)?;
-        let mut p = Self::new(tokens);
+        let mut p = Self::new(source, tokens);
         match p.r_start()? {
             Some(root) => Ok(Parsed { ast: p.ast, root }),
             None => Err(ParseError {
@@ -85,6 +88,23 @@ impl Parser {
             let Some(v3) = self.s.expect_literal("}") else { break 'alt1; };
             let _span = self.s.span_from(_mark);
             return Ok(Some({ let _f0 = v2; self.ast.alloc_item(Item { kind: ItemKind::Group { items: _f0 }, span: _span }) }));
+        }
+        self.s.reset(_mark);
+
+        // 'maybe' v=expr
+        'alt2: {
+            let Some(v0) = self.s.expect_literal("maybe") else { break 'alt2; };
+            let Some(v1) = self.r_expr()? else { break 'alt2; };
+            let _span = self.s.span_from(_mark);
+            return Ok(Some({ let _f0 = Some(v1); self.ast.alloc_item(Item { kind: ItemKind::Maybe { value: _f0 }, span: _span }) }));
+        }
+        self.s.reset(_mark);
+
+        // 'maybe'
+        'alt3: {
+            let Some(v0) = self.s.expect_literal("maybe") else { break 'alt3; };
+            let _span = self.s.span_from(_mark);
+            return Ok(Some({ let _f0 = None; self.ast.alloc_item(Item { kind: ItemKind::Maybe { value: _f0 }, span: _span }) }));
         }
         self.s.reset(_mark);
 
@@ -137,11 +157,88 @@ impl Parser {
         self.s.reset(_mark);
         if _cut { return Ok(None); }
 
-        // atom
+        // 'quote' ~ '(' a=quoted ')'
         'alt1: {
-            let Some(v0) = self.r_atom()? else { break 'alt1; };
+            let Some(v0) = self.s.expect_literal("quote") else { break 'alt1; };
+            _cut = true;
+            let Some(v2) = self.s.expect_literal("(") else { break 'alt1; };
+            let Some(v3) = self.r_quoted()? else { break 'alt1; };
+            let Some(v4) = self.s.expect_literal(")") else { break 'alt1; };
+            let _span = self.s.span_from(_mark);
+            return Ok(Some(v3));
+        }
+        self.s.reset(_mark);
+        if _cut { return Ok(None); }
+
+        // atom
+        'alt2: {
+            let Some(v0) = self.r_atom()? else { break 'alt2; };
             let _span = self.s.span_from(_mark);
             return Ok(Some(v0));
+        }
+        self.s.reset(_mark);
+
+        Ok(None)
+    }
+
+    fn r_quoted(&mut self) -> PResult<ExprRef> {
+        let _mark = self.s.mark();
+
+        // token_run
+        'alt0: {
+            let Some(v0) = self.r_token_run()? else { break 'alt0; };
+            let _span = self.s.span_from(_mark);
+            return Ok(Some({ let _f0 = self.s.raw(_span).to_string(); self.ast.alloc_expr(Expr { kind: ExprKind::Verbatim { text: _f0 }, span: _span }) }));
+        }
+        self.s.reset(_mark);
+
+        Ok(None)
+    }
+
+    fn r_token_run(&mut self) -> PResult<Vec<String>> {
+        let _mark = self.s.mark();
+
+        // a=quote_atom+
+        'alt0: {
+            let Some(v0) = self.r__loop1_4()? else { break 'alt0; };
+            let _span = self.s.span_from(_mark);
+            return Ok(Some(v0));
+        }
+        self.s.reset(_mark);
+
+        Ok(None)
+    }
+
+    fn r_quote_atom(&mut self) -> PResult<String> {
+        let _mark = self.s.mark();
+
+        // a=NAME
+        'alt0: {
+            let Some(v0) = self.s.expect_kind(0 /* NAME */) else { break 'alt0; };
+            let _span = self.s.span_from(_mark);
+            return Ok(Some(v0.text.clone()));
+        }
+        self.s.reset(_mark);
+
+        // a=NUMBER
+        'alt1: {
+            let Some(v0) = self.s.expect_kind(1 /* NUMBER */) else { break 'alt1; };
+            let _span = self.s.span_from(_mark);
+            return Ok(Some(v0.text.clone()));
+        }
+        self.s.reset(_mark);
+
+        // !')' a=OPERATOR
+        'alt2: {
+            {
+                let _la = self.s.mark();
+                let _ok = self.s.expect_literal(")").is_some();
+                self.s.reset(_la);
+                if _ok { break 'alt2; }
+            }
+            let Some(v1) = self.s.expect_kind(2 /* OPERATOR */) else { break 'alt2; };
+            let _span = self.s.span_from(_mark);
+            return Ok(Some(v1.text.clone()));
         }
         self.s.reset(_mark);
 
@@ -185,7 +282,7 @@ impl Parser {
 
         // a=','.expr+
         'alt0: {
-            let Some(v0) = self.r__gather_5()? else { break 'alt0; };
+            let Some(v0) = self.r__gather_6()? else { break 'alt0; };
             let _span = self.s.span_from(_mark);
             return Ok(Some(v0));
         }
@@ -221,7 +318,7 @@ impl Parser {
 
         // a=','.binding+
         'alt0: {
-            let Some(v0) = self.r__gather_7()? else { break 'alt0; };
+            let Some(v0) = self.r__gather_8()? else { break 'alt0; };
             let _span = self.s.span_from(_mark);
             return Ok(Some(v0));
         }
@@ -350,7 +447,29 @@ impl Parser {
         Ok(Some(_items))
     }
 
-    fn r__loop0_4(&mut self) -> PResult<Vec<ExprRef>> {
+    fn r__loop1_4(&mut self) -> PResult<Vec<String>> {
+        let _start = self.s.mark();
+        let mut _items: Vec<String> = Vec::new();
+        'outer: loop {
+            let _mark = self.s.mark();
+            // quote_atom
+            'alt0: {
+                let Some(v0) = self.r_quote_atom()? else { break 'alt0; };
+                _items.push(v0);
+                continue 'outer;
+            }
+            self.s.reset(_mark);
+            break 'outer;
+        }
+
+        if _items.is_empty() {
+            self.s.reset(_start);
+            return Ok(None);
+        }
+        Ok(Some(_items))
+    }
+
+    fn r__loop0_5(&mut self) -> PResult<Vec<ExprRef>> {
         let _start = self.s.mark();
         let mut _items: Vec<ExprRef> = Vec::new();
         'outer: loop {
@@ -369,13 +488,13 @@ impl Parser {
         Ok(Some(_items))
     }
 
-    fn r__gather_5(&mut self) -> PResult<Vec<ExprRef>> {
+    fn r__gather_6(&mut self) -> PResult<Vec<ExprRef>> {
         let _mark = self.s.mark();
 
         // expr (',' expr)*
         'alt0: {
             let Some(v0) = self.r_expr()? else { break 'alt0; };
-            let Some(v1) = self.r__loop0_4()? else { break 'alt0; };
+            let Some(v1) = self.r__loop0_5()? else { break 'alt0; };
             let _span = self.s.span_from(_mark);
             return Ok(Some({ let mut _v = vec![v0]; _v.extend(v1); _v }));
         }
@@ -384,7 +503,7 @@ impl Parser {
         Ok(None)
     }
 
-    fn r__loop0_6(&mut self) -> PResult<Vec<BindingRef>> {
+    fn r__loop0_7(&mut self) -> PResult<Vec<BindingRef>> {
         let _start = self.s.mark();
         let mut _items: Vec<BindingRef> = Vec::new();
         'outer: loop {
@@ -403,13 +522,13 @@ impl Parser {
         Ok(Some(_items))
     }
 
-    fn r__gather_7(&mut self) -> PResult<Vec<BindingRef>> {
+    fn r__gather_8(&mut self) -> PResult<Vec<BindingRef>> {
         let _mark = self.s.mark();
 
         // binding (',' binding)*
         'alt0: {
             let Some(v0) = self.r_binding()? else { break 'alt0; };
-            let Some(v1) = self.r__loop0_6()? else { break 'alt0; };
+            let Some(v1) = self.r__loop0_7()? else { break 'alt0; };
             let _span = self.s.span_from(_mark);
             return Ok(Some({ let mut _v = vec![v0]; _v.extend(v1); _v }));
         }
@@ -457,6 +576,7 @@ pub struct Item {
 pub enum ItemKind {
     Let { name: String, value: ExprRef },
     Group { items: Vec<ItemRef> },
+    Maybe { value: Option<ExprRef> },
 }
 
 impl std::ops::Index<ItemRef> for Ast {
@@ -482,6 +602,7 @@ pub enum ExprKind {
     Num { value: String },
     Ref { name: String },
     Call { name: String, args: Vec<ExprRef> },
+    Verbatim { text: String },
 }
 
 impl std::ops::Index<ExprRef> for Ast {
@@ -586,6 +707,12 @@ impl Ast {
                 _s.push_str(")");
                 _s
             }
+            ItemKind::Maybe { value } => {
+                let mut _s = String::from("(Maybe value=");
+                _s.push_str(&match value { Some(_x) => self.dump_expr(*_x), None => "none".to_string() });
+                _s.push_str(")");
+                _s
+            }
         }
     }
 
@@ -609,6 +736,12 @@ impl Ast {
                 _s.push_str(&rt::dump_str(name));
                 _s.push_str(" args=");
                 _s.push_str(&format!("[{}]", args.iter().map(|_x| self.dump_expr(*_x)).collect::<Vec<_>>().join(" ")));
+                _s.push_str(")");
+                _s
+            }
+            ExprKind::Verbatim { text } => {
+                let mut _s = String::from("(Verbatim text=");
+                _s.push_str(&rt::dump_str(text));
                 _s.push_str(")");
                 _s
             }
@@ -640,10 +773,10 @@ impl Parsed {
 /// Punctuation the grammar mentions, longest first, so that the tokeniser matches `**`
 /// as one token rather than two. Alphanumeric literals are absent: those arrive as
 /// identifiers and are matched by text.
-const LITERALS: &[&str] = &["(", ")", ",", ":", "=", "{", "}"];
+const LITERALS: &[&str] = &["(", ")", ",", ":", "{", "}"];
 
 /// Token types, in declaration order — the index is the kind generated code matches on.
-const TOKEN_NAMES: &[&str] = &["NAME", "NUMBER"];
+const TOKEN_NAMES: &[&str] = &["NAME", "NUMBER", "OPERATOR"];
 
 /// Public so a consumer can tokenise without parsing — editor tooling, and the test that
 /// checks this table against the hand-written bootstrap lexer.
@@ -655,25 +788,31 @@ pub const TABLE: rt::TokenTable = rt::TokenTable {
     layout: None,
     brackets: &[],
     cook: &[],
+    after: &[],
 };
 
 /// `(kind, automaton)`. First match wins, so order is significant.
-const TOKEN_PATTERNS: &[(u32, rt::Dfa)] = &[(0, rt::Dfa { states: DFA_0 }), (1, rt::Dfa { states: DFA_1 })];
+const TOKEN_PATTERNS: &[(u32, rt::Dfa)] = &[(0, rt::Dfa { states: DFA_0 }), (1, rt::Dfa { states: DFA_1 }), (2, rt::Dfa { states: DFA_2 })];
 
 /// Matched and discarded: whitespace, comments.
-const SKIP_PATTERNS: &[rt::Dfa] = &[rt::Dfa { states: DFA_2 }];
+const SKIP_PATTERNS: &[rt::Dfa] = &[rt::Dfa { states: DFA_3 }];
 
 // Each pattern compiled to a DFA by the generator. The runtime walks these and never
 // sees a regex, which is what keeps the token definitions portable data.
 const DFA_0: &[rt::DfaState] = &[
-    rt::DfaState { transitions: &[(65, 90, 1), (95, 95, 1), (97, 122, 1)], accepting: false },
-    rt::DfaState { transitions: &[(48, 57, 1), (65, 90, 1), (95, 95, 1), (97, 122, 1)], accepting: true },
+    rt::DfaState { transitions: &[(65, 90, 1), (95, 95, 1), (97, 122, 1), (195, 195, 2)], accepting: false },
+    rt::DfaState { transitions: &[(48, 57, 1), (65, 90, 1), (95, 95, 1), (97, 122, 1), (195, 195, 2)], accepting: true },
+    rt::DfaState { transitions: &[(128, 191, 1)], accepting: false },
 ];
 const DFA_1: &[rt::DfaState] = &[
     rt::DfaState { transitions: &[(48, 57, 1)], accepting: false },
     rt::DfaState { transitions: &[(48, 57, 1)], accepting: true },
 ];
 const DFA_2: &[rt::DfaState] = &[
+    rt::DfaState { transitions: &[(33, 33, 1), (38, 38, 1), (42, 43, 1), (45, 47, 1), (60, 62, 1), (124, 124, 1)], accepting: false },
+    rt::DfaState { transitions: &[], accepting: true },
+];
+const DFA_3: &[rt::DfaState] = &[
     rt::DfaState { transitions: &[(9, 10, 1), (13, 13, 1), (32, 32, 1)], accepting: false },
     rt::DfaState { transitions: &[(9, 10, 1), (13, 13, 1), (32, 32, 1)], accepting: true },
 ];

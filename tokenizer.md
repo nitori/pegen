@@ -242,7 +242,16 @@ Where the grammars land:
 | A. Patterns | ✓ | ✓ | ✓ | ✓ |
 | B. Cook | ✓ | ✓ | ✓ | ✓ entities |
 | C. Stream shape | – | ✓ `python3` | ✓ *a second family* | – |
-| D. Mode switch | – | ✓ regex after `=` | ✓ block scalars | ✓ dominant |
+| D. Mode switch | – | – *a guard suffices* | ✓ block scalars | ✓ dominant |
+
+**A. also covers one thing that looks like D.** A token type can be *guarded* by what
+precedes it — `REGEX = /…/ after '=' | '|'` — which is lookbehind on one token, not a
+mode. That is what `meta.peg` needs for a regex literal, and what JavaScript needs to
+tell `/` division from `/` regex. Reach for the mode stack only where something must be
+counted or nested: an f-string's braces, a heredoc's terminator, a tag language's
+attribute region. A guarded type is offered ahead of the punctuation literals, since the
+guard exists precisely to say that here a character is not the operator it usually
+spells.
 
 ### B is the cheap one, and it was missing entirely
 
@@ -314,8 +323,9 @@ exposing them individually and having to take them back.
 
 **The triggers, in order:**
 
-1. **The mode stack (§6, D), at milestone 8.** `meta.peg`'s regex literal needs it, which
-   is earlier than `PLAN.md` §3 assumed.
+1. **The mode stack (§6, D)** — but *not* at milestone 8, as an earlier draft of this
+   section guessed. `meta.peg`'s regex literal turned out to need a one-token guard, so
+   the mode stack still waits for a consumer that nests: f-strings, heredocs, tags.
 2. **Line continuation, at milestone 10.** A Tier-1 parameter with a real consumer, and
    §8 shows it is two rules rather than one.
 3. **A second Python-like dialect.** That is when the `indents` preset table earns its

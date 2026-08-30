@@ -8,8 +8,8 @@
 //! `'{'` inside a string literal and multi-line actions are already handled.
 
 use crate::diag::{Diagnostic, Result, Span};
-use crate::meta::cst::{Arg, Expr, ExprKind};
-use crate::meta::parser::unquote;
+use crate::meta::cst::{Alt, Arg, Atom, AtomKind, Expr, ExprKind, Item, Rule};
+use crate::meta::cst::unquote;
 use crate::meta::token::{TokKind, Token};
 
 /// Parse one action body. `span` covers the braces, for errors on an empty body.
@@ -141,7 +141,7 @@ impl<'a> P<'a> {
                 ExprKind::Project { base: Box::new(e), field: f }
             } else {
                 let f = self.expect_name()?.text.clone();
-                ExprKind::Field { base: Box::new(e), name: f }
+                ExprKind::Attr { base: Box::new(e), name: f }
             };
             e = Expr { kind, span: base.to(self.prev_span()) };
         }
@@ -251,4 +251,48 @@ impl<'a> P<'a> {
             _ => false,
         }
     }
+}
+
+/// Read every action in a grammar as a DSL expression.
+///
+/// Only called when the grammar declares an `ast { … }` block: without one an action may
+/// hold anything the target understands, and re-reading it would be wrong.
+pub fn parse_all(rules: &mut [&mut Rule]) -> Result<()> {
+    fn walk(alts: &mut [Alt]) -> Result<()> {
+        for alt in alts {
+            if let Some(action) = &mut alt.action {
+                action.expr = Some(crate::meta::action::parse(&action.toks, action.span)?);
+            }
+            for item in &mut alt.items {
+                walk_item(&mut item.item)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn walk_item(item: &mut Item) -> Result<()> {
+        match item {
+            Item::OptGroup(alts) => walk(alts),
+            Item::Optional(a) | Item::Repeat0(a) | Item::Repeat1(a) | Item::Forced(a) => walk_atom(a),
+            Item::Lookahead { atom, .. } => walk_atom(atom),
+            Item::Gather { sep, node } => {
+                walk_atom(sep)?;
+                walk_atom(node)
+            }
+            Item::Plain(a) => walk_atom(a),
+            Item::Cut => Ok(()),
+        }
+    }
+
+    fn walk_atom(atom: &mut Atom) -> Result<()> {
+        match &mut atom.kind {
+            AtomKind::Group(alts) => walk(alts),
+            _ => Ok(()),
+        }
+    }
+
+    for rule in rules {
+        walk(&mut rule.alts)?;
+    }
+    Ok(())
 }

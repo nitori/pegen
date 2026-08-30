@@ -170,6 +170,10 @@ pub trait Actions: Naming {
 
     fn concat(&self, left: &str, right: &str) -> String;
 
+    /// `++` over two strings rather than two lists — what a diagnosis quoting the input
+    /// is built from.
+    fn str_concat(&self, left: &str, right: &str) -> String;
+
     fn cons(&self, head: &str, tail: &str) -> String;
 
     /// `a ?? b`. Must not evaluate the default when the optional matched, nor the
@@ -177,6 +181,18 @@ pub trait Actions: Naming {
     fn default(&self, opt: &str, alt: &str) -> String;
 
     fn flatten(&self, code: &str) -> String;
+
+    /// The source text an alternative matched, as a string. Reconstructing it from the
+    /// tokens is not the same thing: the spacing an author wrote is part of what an
+    /// action body carried through to a target language means.
+    fn raw(&self, span_var: &str) -> String;
+
+    /// An optional field that is deliberately absent — `None()` in an action.
+    fn absent(&self) -> String;
+
+    /// Report a diagnosis and abandon the parse. Reached only from an `(error)` rule, so
+    /// it never runs during a parse that could still succeed (`PLAN.md` §6.2).
+    fn raise_error(&self, msg: &str, span_var: &str) -> String;
 
     /// Not always a source literal: Rust's `"a"` is a `&str` where the DSL means `String`.
     fn str_expr(&self, s: &str) -> String {
@@ -231,7 +247,7 @@ pub trait Backend: Actions + Declarations {
     /// `memoised` is every rule needing a cache, for a target that gives each its own.
     fn prelude(&self, ir: &crate::ir::Ir, memoised: &[&Rule], types: Option<&Types>) -> String;
 
-    fn entry_point(&self, start: &RuleCtx) -> String;
+    fn entry_point(&self, start: &RuleCtx, error_rules: bool) -> String;
 
     /// Closes whatever `prelude` opened around the rules.
     fn rules_end(&self) -> String {
@@ -244,6 +260,11 @@ pub trait Backend: Actions + Declarations {
 
     /// Down to the opening of the body, including any wrapper the decorators need.
     fn rule_open(&self, cx: &RuleCtx) -> String;
+
+    /// Return nothing unless the error-reporting pass is running. Emitted at the top of
+    /// an `(error)` rule, which is what keeps it from rejecting input the first pass
+    /// would have accepted (`PLAN.md` §6.2).
+    fn gate_error_rules(&self) -> String;
 
     fn rule_close(&self, cx: &RuleCtx) -> String {
         let _ = cx;

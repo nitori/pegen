@@ -59,6 +59,10 @@ impl Actions for Rust<'_> {
         format!("{{ let mut _v = {left}; _v.extend({right}); _v }}")
     }
 
+    fn str_concat(&self, left: &str, right: &str) -> String {
+        format!("({left} + &{right})")
+    }
+
     fn cons(&self, head: &str, tail: &str) -> String {
         format!("{{ let mut _v = vec![{head}]; _v.extend({tail}); _v }}")
     }
@@ -70,6 +74,20 @@ impl Actions for Rust<'_> {
 
     fn flatten(&self, code: &str) -> String {
         format!("{code}.into_iter().flatten().collect::<Vec<_>>()")
+    }
+
+    fn raw(&self, span_var: &str) -> String {
+        format!("self.s.raw({span_var}).to_string()")
+    }
+
+    fn absent(&self) -> String {
+        "None".to_string()
+    }
+
+    /// No semicolon: the block's tail is the `return`, so its type is `!` and it coerces
+    /// to whatever the alternative was going to produce.
+    fn raise_error(&self, msg: &str, span_var: &str) -> String {
+        format!("{{ return self.s.raise({msg}, {span_var}.start) }}")
     }
 
     fn str_expr(&self, s: &str) -> String {

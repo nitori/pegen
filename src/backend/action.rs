@@ -80,7 +80,7 @@ impl<'a, B: Actions> Compiler<'a, B> {
             ExprKind::Var(n) => self.var(n, e),
             ExprKind::Apply { name, args } => self.apply(name, args, e),
 
-            ExprKind::Field { base, name } => {
+            ExprKind::Attr { base, name } => {
                 let base_ty = self.ty_of(base)?;
                 let (code, _) = self.expr(base, &Ty::Unknown)?;
                 let out = match &base_ty {
@@ -127,7 +127,11 @@ impl<'a, B: Actions> Compiler<'a, B> {
             ExprKind::Concat(l, r) => {
                 let (lc, lt) = self.expr(l, want)?;
                 let (rc, _) = self.expr(r, want)?;
-                Ok((self.b.concat(&lc, &rc), lt))
+                let joined = match lt {
+                    Ty::Scalar("string") => self.b.str_concat(&lc, &rc),
+                    _ => self.b.concat(&lc, &rc),
+                };
+                Ok((joined, lt))
             }
 
             ExprKind::Cons(head, tail) => {
@@ -189,7 +193,18 @@ impl<'a, B: Actions> Compiler<'a, B> {
             return Ok((self.construct(&decl.name, &variant.name, &fields, e)?, ty));
         }
 
-        // `flatten` is the only builtin; the checker rejected anything else.
+        if name == "raw" {
+            return Ok((self.b.raw(&self.span_var), Ty::Scalar("string")));
+        }
+        if name == "None" {
+            return Ok((self.b.absent(), Ty::Opt(Box::new(Ty::Unknown))));
+        }
+        if name == "error" {
+            let (msg, _) = self.expr(&args[0].value, &Ty::Scalar("string"))?;
+            return Ok((self.b.raise_error(&msg, &self.span_var), Ty::Unknown));
+        }
+
+        // `flatten` is the only builtin left; the checker rejected anything else.
         let (code, ty) = self.expr(&args[0].value, &Ty::Unknown)?;
         let inner = match ty {
             Ty::List(t) => (*t).clone(),
@@ -253,7 +268,7 @@ fn count_uses(e: &Expr, out: &mut HashMap<String, usize>) {
                 count_uses(&a.value, out);
             }
         }
-        ExprKind::Field { base, .. } | ExprKind::Project { base, .. } => count_uses(base, out),
+        ExprKind::Attr { base, .. } | ExprKind::Project { base, .. } => count_uses(base, out),
         ExprKind::List(items) => {
             for i in items {
                 count_uses(i, out);

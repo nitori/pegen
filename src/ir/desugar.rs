@@ -19,7 +19,7 @@ use crate::meta::cst;
 
 pub fn desugar(grammar: &cst::Grammar) -> Result<Ir> {
     let mut by_name: HashMap<&str, RuleId> = HashMap::new();
-    for (i, rule) in grammar.rules.iter().enumerate() {
+    for (i, rule) in grammar.rules().iter().enumerate() {
         if let Some(prev) = by_name.insert(&rule.name, RuleId(i)) {
             return Err(Diagnostic::new(
                 rule.span,
@@ -27,21 +27,28 @@ pub fn desugar(grammar: &cst::Grammar) -> Result<Ir> {
             )
             .note(format!(
                 "first defined at line {}",
-                grammar.rules[prev.0].span.start.line
+                grammar.rules()[prev.0].span.start.line
             )));
         }
     }
 
     let mut d = Desugar {
         by_name,
-        declared_count: grammar.rules.len(),
-        declared: Vec::with_capacity(grammar.rules.len()),
+        declared_count: grammar.rules().len(),
+        declared: Vec::with_capacity(grammar.rules().len()),
         synth: Vec::new(),
         dedup: HashMap::new(),
         counter: 0,
     };
 
-    for (i, rule) in grammar.rules.iter().enumerate() {
+    for (i, rule) in grammar.rules().iter().enumerate() {
+        // Which flags exist is not something the grammar of grammar files can state, so
+        // a parser generated from it accepts any name and the check belongs here.
+        if let Some(bad) = rule.flags.iter().find(|f| !ir::KNOWN_FLAGS.contains(&f.as_str())) {
+            return Err(Diagnostic::new(rule.span, format!("unknown rule flag `{bad}`"))
+                .note(format!("known flags: {}", ir::KNOWN_FLAGS.join(", "))));
+        }
+
         let alts = d.alts(&rule.alts)?;
         let memo = rule.flags.iter().any(|f| f == "memo");
         d.declared.push(Rule {
@@ -72,8 +79,8 @@ pub fn desugar(grammar: &cst::Grammar) -> Result<Ir> {
         .map(|m| Meta {
             name: m.name.clone(),
             value: m.value.as_ref().map(|v| match v {
-                cst::MetaValue::Name(n) => n.clone(),
-                cst::MetaValue::String(s) => s.clone(),
+                cst::MetaValue::MetaName(n) => n.clone(),
+                cst::MetaValue::MetaStr(s) => crate::meta::cst::unquote(s),
             }),
             span: m.span,
         })
@@ -102,23 +109,73 @@ pub fn desugar(grammar: &cst::Grammar) -> Result<Ir> {
 /// Fold the `lexer { … }` entries into the configuration a backend reads.
 fn lexer(grammar: &cst::Grammar) -> Result<ir::Lexer> {
     let mut out = ir::Lexer::default();
-    for decl in &grammar.lexer {
-        match decl {
-            cst::LexerDecl::Indents { dialect, span } => {
-                let d = crate::dialect::indents(dialect)
-                    .expect("the parser rejects an unknown dialect");
+    let mut seen: Vec<&str> = Vec::new();
+
+    for entry in grammar.lexer() {
+        // Checked here rather than while parsing, because "this name is not a dialect"
+        // and "this setting is given twice" are not things the grammar of grammar files
+        // can state — so a parser generated from it would let them through.
+        if seen.contains(&entry.name()) {
+            return Err(Diagnostic::new(
+                entry.span(),
+                format!("`{}` is declared twice", entry.name()),
+            ));
+        }
+        seen.push(entry.name());
+
+        match entry {
+            cst::LexerEntry::Indents { dialect, span } => {
+                let d = crate::dialect::indents(dialect).ok_or_else(|| {
+                    Diagnostic::new(*span, format!("unknown `indents` dialect `{dialect}`"))
+                        .note(format!(
+                            "known dialects: {}",
+                            crate::dialect::indent_names()
+                        ))
+                })?;
                 out.layout = Some(ir::Layout { tab: d.tab, span: *span });
             }
-            cst::LexerDecl::Strings { dialect, .. } => {
-                out.strings = Some(
-                    crate::dialect::strings(dialect)
-                        .expect("the parser rejects an unknown dialect"),
-                );
+            cst::LexerEntry::Strings { dialect, span } => {
+                out.strings = Some(crate::dialect::strings(dialect).ok_or_else(|| {
+                    Diagnostic::new(*span, format!("unknown `strings` dialect `{dialect}`"))
+                        .note(format!(
+                            "known dialects: {}",
+                            crate::dialect::string_names()
+                        ))
+                })?);
             }
-            cst::LexerDecl::Brackets { pairs, .. } => out.brackets = pairs.clone(),
+            cst::LexerEntry::Brackets { text, span } => {
+                out.brackets = bracket_pairs(text, *span)?;
+            }
+            cst::LexerEntry::Tokens(_) => {}
         }
     }
     Ok(out)
+}
+
+/// Read `"()[]{}"` as consecutive open/close pairs.
+fn bracket_pairs(text: &str, span: Span) -> Result<Vec<(char, char)>> {
+    let chars: Vec<char> = crate::meta::cst::unquote(text).chars().collect();
+    if chars.is_empty() {
+        return Err(Diagnostic::new(span, "`brackets` names no delimiters"));
+    }
+    if !chars.len().is_multiple_of(2) {
+        return Err(Diagnostic::new(span, "`brackets` needs an even number of characters")
+            .note("each pair is an opening delimiter followed by its closing one"));
+    }
+
+    let mut pairs = Vec::new();
+    for pair in chars.chunks(2) {
+        let (open, close) = (pair[0], pair[1]);
+        if open == close {
+            return Err(Diagnostic::new(
+                span,
+                format!("`{open}` cannot be both the opening and closing delimiter"),
+            )
+            .note("nesting depth is not recoverable from a symmetric delimiter"));
+        }
+        pairs.push((open, close));
+    }
+    Ok(pairs)
 }
 
 /// What `layout` demands of the token declarations around it.
@@ -271,7 +328,7 @@ impl<'a> Desugar<'a> {
         Ok(match item {
             cst::Item::Plain(atom) => self.atom(atom)?,
 
-            cst::Item::Opt(atom) => ItemKind::Optional(Box::new(self.atom(atom)?)),
+            cst::Item::Optional(atom) => ItemKind::Optional(Box::new(self.atom(atom)?)),
 
             // `[ a | b ]` — the alternatives become a `_tmp_N` rule, then the reference
             // to it is marked optional. `[ a ]` collapses to a plain optional item.
@@ -360,11 +417,12 @@ impl<'a> Desugar<'a> {
                 }
             }
 
-            cst::AtomKind::Literal { value, soft } => {
-                if *soft {
-                    ItemKind::SoftKeyword(value.clone())
-                } else {
-                    ItemKind::Keyword(value.clone())
+            // Double quotes mark a soft keyword, single quotes a hard one.
+            cst::AtomKind::Literal { text } => {
+                let value = crate::meta::cst::unquote(text);
+                match text.starts_with('"') {
+                    true => ItemKind::SoftKeyword(value),
+                    false => ItemKind::Keyword(value),
                 }
             }
         })
@@ -416,7 +474,7 @@ fn key_kind(kind: &ItemKind) -> String {
 fn tokens(grammar: &cst::Grammar) -> Result<Vec<ir::TokenDef>> {
     let mut out: Vec<ir::TokenDef> = Vec::new();
 
-    for def in &grammar.tokens {
+    for def in grammar.tokens() {
         if let Some(prev) = out.iter().find(|d| d.name == def.name) {
             return Err(Diagnostic::new(
                 def.span,
@@ -433,28 +491,73 @@ fn tokens(grammar: &cst::Grammar) -> Result<Vec<ir::TokenDef>> {
             .note("`skip` is the one exception, naming what the tokeniser discards"));
         }
 
+        if !def.after.is_empty() && def.name == ir::TokenDef::SKIP {
+            return Err(Diagnostic::new(def.span, "`skip` cannot be guarded with `after`")
+                .note("what is discarded must not depend on what preceded it"));
+        }
+
         // Checked here, not in a backend: the portable subset is what makes a pattern
         // mean the same thing whether a target compiles it or hands it to its own engine.
+        let mut patterns = Vec::new();
         for p in &def.patterns {
-            crate::regex::validate(&p.regex, &p.flags, p.span)?;
+            let (regex, flags) = split_pattern(p)?;
+            crate::regex::validate(&regex, &flags, p.span)?;
+            patterns.push(ir::Pattern { regex, flags, span: p.span });
         }
 
         out.push(ir::TokenDef {
             name: def.name.clone(),
-            patterns: def
-                .patterns
-                .iter()
-                .map(|p| ir::Pattern {
-                    regex: p.regex.clone(),
-                    flags: p.flags.clone(),
-                    span: p.span,
-                })
-                .collect(),
+            patterns,
+            after: def.after.iter().map(|a| crate::meta::cst::unquote(a)).collect(),
             span: def.span,
         });
     }
 
     Ok(out)
+}
+
+/// Split `/re/flags` into its two halves.
+///
+/// An interpretation, so it happens here rather than in the CST: `src/meta/cst.rs` holds
+/// the literal as the author typed it, which is also the only form a generated parser can
+/// hand back without a tokeniser that knows what a regex literal is made of.
+fn split_pattern(p: &cst::Pattern) -> Result<(String, String)> {
+    let delim = p.text.chars().next().expect("a regex literal keeps its delimiter");
+    let close = p.text.rfind(delim).expect("a regex literal keeps its closing delimiter");
+
+    let regex = resolve_delim(&p.text[delim.len_utf8()..close], delim);
+    let flags = p.text[close + delim.len_utf8()..].to_string();
+
+    for f in flags.chars() {
+        if !crate::regex::KNOWN_FLAGS.contains(f) {
+            return Err(Diagnostic::new(p.span, format!("unknown regex flag `{f}`"))
+                .note(format!("known flags: {}", crate::regex::KNOWN_FLAGS)));
+        }
+    }
+    Ok((regex, flags))
+}
+
+/// `\<delim>` inside a regex literal means a literal delimiter, and the regex engine
+/// would reject the escape — so the backslash comes off here. Every other escape is the
+/// engine's business and passes through untouched.
+fn resolve_delim(s: &str, delim: char) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some(n) if n == delim => out.push(delim),
+            Some(n) => {
+                out.push('\\');
+                out.push(n);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 /// Upper-case names denote tokens — the convention `python.gram` documents and uses.

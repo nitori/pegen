@@ -194,15 +194,36 @@ pub type MemoCache<T> = HashMap<usize, (usize, Option<T>)>;
 
 /// The token buffer and cursor, plus the primitive matchers generated code calls.
 pub struct ParserState {
+    /// Kept so an action can ask for the text it matched, which no reconstruction from
+    /// tokens can recover — the spacing an author wrote is part of what it means.
+    source: String,
     tokens: Vec<Token>,
     pos: usize,
     /// Nesting depth, used only for indenting trace output.
     pub level: usize,
+    /// Whether `(error)` rules may run (`PLAN.md` §6.2). Off for the first pass, so a
+    /// rule that exists only to diagnose bad input cannot reject good input.
+    pub error_rules_enabled: bool,
+    /// The furthest token the cursor reached, which is the best guess at where a parse
+    /// went wrong when no `(error)` rule has anything more specific to say.
+    pub furthest_token: usize,
 }
 
 impl ParserState {
-    pub fn new(tokens: Vec<Token>) -> Self {
-        ParserState { tokens, pos: 0, level: 0 }
+    pub fn new(source: &str, tokens: Vec<Token>) -> Self {
+        ParserState {
+            source: source.to_string(),
+            tokens,
+            pos: 0,
+            level: 0,
+            error_rules_enabled: false,
+            furthest_token: 0,
+        }
+    }
+
+    /// The source an alternative matched, from the span the parser computed for it.
+    pub fn raw(&self, span: Span) -> &str {
+        &self.source[span.start..span.end]
     }
 
     pub fn mark(&self) -> usize {
@@ -232,7 +253,18 @@ impl ParserState {
         if self.pos < self.tokens.len() - 1 {
             self.pos += 1;
         }
+        self.furthest_token = self.furthest_token.max(self.pos);
         t
+    }
+
+    /// Where the first pass ran out of input, for when nothing more specific is known.
+    pub fn furthest_pos(&self) -> usize {
+        self.tokens[self.furthest_token.min(self.tokens.len() - 1)].start
+    }
+
+    /// Fail the whole parse with a diagnosis, from an `(error)` rule's action.
+    pub fn raise<T>(&self, msg: String, pos: usize) -> PResult<T> {
+        Err(ParseError { msg, pos })
     }
 
     /// Match a declared token type by its table index.
@@ -394,6 +426,9 @@ pub struct TokenTable {
     pub brackets: &'static [(char, char)],
     /// `(token kind, escapes)` for the types a string dialect supplied.
     pub cook: &'static [(u32, Cook)],
+    /// `(token kind, texts the preceding token may have had)`. Lookbehind rather than a
+    /// mode, which is all a regex-or-divide distinction needs.
+    pub after: &'static [(u32, &'static [&'static str])],
 }
 
 /// What a string dialect resolves, as parameters rather than code, so a second dialect
@@ -506,37 +541,39 @@ pub fn tokenize(source: &str, table: &TokenTable) -> Result<Vec<Token>, ParseErr
             continue;
         }
 
-        for lit in table.literals {
-            if source[pos..].starts_with(lit) {
-                out.push(Token {
-                    kind: TokenKind::Literal,
-                    text: (*lit).to_string(),
-                    cooked: None,
-                    start: pos,
-                    end: pos + lit.len(),
-                });
-                pos += lit.len();
-                track_brackets(table, lit, &mut open);
-                continue 'next;
-            }
-        }
+        // A guarded type is tried ahead of the literals, because its guard exists to say
+        // that here this character is not the operator it usually spells.
+        let mut hit = first_match(table, &source[pos..], &out, true);
 
-        for (kind, dfa) in table.patterns {
-            match dfa_match(dfa, &source[pos..]) {
-                Some(n) if n > 0 => {
-                    let end = pos + n;
-                    let text = source[pos..end].to_string();
-                    track_brackets(table, &text, &mut open);
-                    let cooked = match table.cook.iter().find(|(k, _)| k == kind) {
-                        Some((_, c)) => Some(cook(&text, c, pos)?),
-                        None => None,
-                    };
-                    out.push(Token { kind: TokenKind::Type(*kind), text, cooked, start: pos, end });
-                    pos = end;
+        if hit.is_none() {
+            for lit in table.literals {
+                if source[pos..].starts_with(lit) {
+                    out.push(Token {
+                        kind: TokenKind::Literal,
+                        text: (*lit).to_string(),
+                        cooked: None,
+                        start: pos,
+                        end: pos + lit.len(),
+                    });
+                    pos += lit.len();
+                    track_brackets(table, lit, &mut open);
                     continue 'next;
                 }
-                _ => {}
             }
+            hit = first_match(table, &source[pos..], &out, false);
+        }
+
+        if let Some((kind, n)) = hit {
+            let end = pos + n;
+            let text = source[pos..end].to_string();
+            track_brackets(table, &text, &mut open);
+            let cooked = match table.cook.iter().find(|(k, _)| *k == kind) {
+                Some((_, c)) => Some(cook(&text, c, pos)?),
+                None => None,
+            };
+            out.push(Token { kind: TokenKind::Type(kind), text, cooked, start: pos, end });
+            pos = end;
+            continue 'next;
         }
 
         let c = source[pos..].chars().next().expect("pos is inside source");
@@ -668,6 +705,34 @@ fn line_start(
         }
     }
     Ok((pos, true))
+}
+
+/// The first pattern that matches at the cursor, among either the guarded types or the
+/// unguarded ones. A guarded type is offered only directly after one of the texts it
+/// names, which is what keeps `/` from starting a regex where a division could stand.
+fn first_match(
+    table: &TokenTable,
+    rest: &str,
+    out: &[Token],
+    guarded: bool,
+) -> Option<(u32, usize)> {
+    for (kind, dfa) in table.patterns {
+        let after = table.after.iter().find(|(k, _)| k == kind).map(|(_, t)| *t);
+        if after.is_some() != guarded {
+            continue;
+        }
+        if let Some(texts) = after
+            && !out.last().is_some_and(|p| texts.contains(&p.text.as_str()))
+        {
+            continue;
+        }
+        if let Some(n) = dfa_match(dfa, rest)
+            && n > 0
+        {
+            return Some((*kind, n));
+        }
+    }
+    None
 }
 
 /// Resolve a quoted match into the value an action sees. The delimiters are stripped
@@ -810,7 +875,7 @@ mod tests {
                     end: 6,
                 },
             ];
-            P { s: ParserState::new(tokens), cache: MemoCache::new(), calls: 0 }
+            P { s: ParserState::new("a b c", tokens), cache: MemoCache::new(), calls: 0 }
         }
 
         fn cache(&mut self) -> &mut MemoCache<usize> {

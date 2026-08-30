@@ -160,10 +160,13 @@ impl rt::HasState for {name} {{
 // `non_snake_case` is allowed because synthetic rules are named `_loop0_1`, which becomes
 // the method `r__loop0_1`. Keeping the double underscore preserves the correspondence to
 // the IR — and to CPython's naming — which is worth more than satisfying the lint.
-#[allow(dead_code, unused_variables, unused_labels, non_snake_case, clippy::all)]
+// `unreachable_code` is for `error(…)`: the action diverges, so the `Ok(Some(…))`
+// around it is never reached — which is the point.
+#[allow(dead_code, unused_variables, unused_labels, unused_braces, unused_parens,
+        unreachable_code, non_snake_case, clippy::all)]
 impl {name} {{
-    pub fn new(tokens: Vec<{rt}::Token>) -> Self {{
-        {name} {{ s: ParserState::new(tokens){inits} }}
+    pub fn new(source: &str, tokens: Vec<{rt}::Token>) -> Self {{
+        {name} {{ s: ParserState::new(source, tokens){inits} }}
     }}
 "
         );
@@ -185,7 +188,7 @@ impl {name} {{
         out
     }
 
-    fn entry_point(&self, start: &RuleCtx) -> String {
+    fn entry_point(&self, start: &RuleCtx, error_rules: bool) -> String {
         let method = &start.method;
 
         // A handle means nothing without its arena, so both come back.
@@ -194,18 +197,53 @@ impl {name} {{
             false => ("Node", "Ok(root)"),
         };
 
-        format!(
-            "
+        if !error_rules {
+            return format!(
+                "
     /// Parse `source`, returning the tree the start rule produced.
     pub fn parse(source: &str) -> Result<{ret}, ParseError> {{
         let tokens = tokenize(source, &TABLE)?;
-        let mut p = Self::new(tokens);
+        let mut p = Self::new(source, tokens);
         match p.{method}()? {{
             Some(root) => {ok},
             None => Err(ParseError {{
                 msg: \"syntax error\".to_string(),
                 pos: p.s.byte_pos(),
             }}),
+        }}
+    }}
+"
+            );
+        }
+
+        format!(
+            "
+    /// Parse `source`, returning the tree the start rule produced.
+    ///
+    /// Two passes (`PLAN.md` §6.2). The first runs with the grammar's `(error)` rules
+    /// inert, so they cannot reject input this parser should accept. Only if it fails do
+    /// they run, to say something better than \"syntax error\" — and if they have nothing
+    /// to say, the first pass's own report stands, so a bad `(error)` rule cannot make a
+    /// message worse.
+    pub fn parse(source: &str) -> Result<{ret}, ParseError> {{
+        let mut p = Self::new(source, tokenize(source, &TABLE)?);
+        let first = p.{method}();
+        if let Ok(Some(root)) = first {{
+            return {ok};
+        }}
+        let fallback = match first {{
+            Err(e) => e,
+            _ => ParseError {{
+                msg: \"syntax error\".to_string(),
+                pos: p.s.furthest_pos(),
+            }},
+        }};
+
+        let mut q = Self::new(source, tokenize(source, &TABLE)?);
+        q.s.error_rules_enabled = true;
+        match q.{method}() {{
+            Err(diagnosed) => Err(diagnosed),
+            _ => Err(fallback),
         }}
     }}
 "
@@ -265,6 +303,15 @@ impl {name} {{
             })
             .collect::<Vec<_>>()
             .join(", ");
+        let after = t
+            .after
+            .iter()
+            .map(|(k, texts)| {
+                let texts = texts.iter().map(|s| quote(s)).collect::<Vec<_>>().join(", ");
+                format!("({k}, &[{texts}] as &[&str])")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
 
         format!(
             "
@@ -288,6 +335,7 @@ pub const TABLE: rt::TokenTable = rt::TokenTable {{
     layout: {layout},
     brackets: &[{brackets}],
     cook: &[{cook}],
+    after: &[{after}],
 }};
 
 /// `(kind, automaton)`. First match wins, so order is significant.
@@ -308,11 +356,16 @@ const SKIP_PATTERNS: &[rt::Dfa] = &[{skip_patterns}];
         let (method, name, cache) = (&cx.method, &cx.rule.name, &cx.memo_field);
         let ret = self.ret(&cx.ret_ty);
 
-        let decorator = match (cx.left_rec, cx.memo) {
+        // The receiver is spelled by the caller rather than substituted afterwards: a
+        // rule named `postfix` yields the method `r_postfix`, and rewriting `_p` in the
+        // finished string would rename it too.
+        let decorator = |recv: &str| match (cx.left_rec, cx.memo) {
             (true, _) => Some(format!(
-                "rt::memo_left_rec(_p, Self::{cache}, Self::{method}_body)"
+                "rt::memo_left_rec({recv}, Self::{cache}, Self::{method}_body)"
             )),
-            (false, true) => Some(format!("rt::memo(_p, Self::{cache}, Self::{method}_body)")),
+            (false, true) => {
+                Some(format!("rt::memo({recv}, Self::{cache}, Self::{method}_body)"))
+            }
             (false, false) => None,
         };
 
@@ -322,9 +375,12 @@ const SKIP_PATTERNS: &[rt::Dfa] = &[{skip_patterns}];
         let body_fn = match cx.wrapped() {
             false => method.clone(),
             true => {
-                let call = match (&decorator, cx.trace) {
-                    (Some(d), false) => d.replace("_p", "self"),
-                    (Some(d), true) => format!("rt::traced(\"{name}\", self, |_p| {d})"),
+                let call = match (decorator("self"), cx.trace) {
+                    (Some(d), false) => d,
+                    (Some(_), true) => {
+                        let d = decorator("_p").expect("just matched as present");
+                        format!("rt::traced(\"{name}\", self, |_p| {d})")
+                    }
                     (None, _) => format!("rt::traced(\"{name}\", self, Self::{method}_body)"),
                 };
                 let _ = write!(
@@ -341,6 +397,11 @@ const SKIP_PATTERNS: &[rt::Dfa] = &[{skip_patterns}];
 
         let _ = write!(out, "\n    fn {body_fn}(&mut self) -> PResult<{ret}> {{\n");
         out
+    }
+
+    fn gate_error_rules(&self) -> String {
+        "        if !self.s.error_rules_enabled {\n            return Ok(None);\n        }\n"
+            .to_string()
     }
 
     fn rule_close(&self, _cx: &RuleCtx) -> String {

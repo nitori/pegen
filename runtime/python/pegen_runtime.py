@@ -182,12 +182,33 @@ class ParseError(Exception):
 class ParserState:
     """The token buffer and cursor, plus the primitive matchers generated code calls."""
 
-    __slots__ = ("tokens", "pos", "level")
+    __slots__ = ("source", "tokens", "pos", "level", "error_rules_enabled", "furthest_token")
 
-    def __init__(self, tokens):
+    def __init__(self, source, tokens):
+        # Held as bytes because spans are byte offsets, so that a span means the same
+        # thing here as it does in a target whose strings are bytes.
+        self.source = source.encode()
         self.tokens = tokens
         self.pos = 0
         self.level = 0
+        # Whether `(error)` rules may run. Off for the first pass, so a rule that exists
+        # only to diagnose bad input cannot reject good input.
+        self.error_rules_enabled = False
+        # The furthest the cursor reached, which is the best guess at where a parse went
+        # wrong when no `(error)` rule has anything more specific to say.
+        self.furthest_token = 0
+
+    def furthest_pos(self):
+        """Where the first pass ran out, for when nothing more specific is known."""
+        return self.tokens[min(self.furthest_token, len(self.tokens) - 1)].start
+
+    def raise_(self, msg, pos):
+        """Fail the whole parse with a diagnosis, from an `(error)` rule's action."""
+        raise ParseError(msg, pos)
+
+    def raw(self, span):
+        """The source an alternative matched, from the span the parser computed for it."""
+        return self.source[span.start:span.end].decode()
 
     def mark(self):
         return self.pos
@@ -210,6 +231,8 @@ class ParserState:
         t = self.peek()
         if self.pos < len(self.tokens) - 1:
             self.pos += 1
+        if self.pos > self.furthest_token:
+            self.furthest_token = self.pos
         return t
 
     def expect_kind(self, kind):
@@ -334,9 +357,13 @@ class TokenTable:
     shorthand class means the same thing here as it does there.
     """
 
-    __slots__ = ("names", "patterns", "skip", "literals", "layout", "brackets", "cook")
+    __slots__ = (
+        "names", "patterns", "skip", "literals", "layout", "brackets", "cook", "after"
+    )
 
-    def __init__(self, names, patterns, skip, literals, layout=None, brackets=(), cook=()):
+    def __init__(
+        self, names, patterns, skip, literals, layout=None, brackets=(), cook=(), after=()
+    ):
         self.names = names
         self.patterns = patterns
         self.skip = skip
@@ -344,6 +371,7 @@ class TokenTable:
         self.layout = layout
         self.brackets = brackets
         self.cook = dict(cook)
+        self.after = dict(after)
 
 
 class Cook:
@@ -428,6 +456,22 @@ def _line_start(source, table, layout, indents, out, byte_of, pos):
         if indents[-1] != width:
             raise ParseError("unindent does not match any outer indentation level", at)
     return pos, True
+
+
+def _first_match(table, source, pos, out, guarded):
+    """The first pattern matching at `pos`, among either the guarded types or the
+    unguarded ones. A guarded type is offered only directly after one of the texts it
+    names, which is what keeps `/` from starting a regex where a division could stand."""
+    for kind, pattern in table.patterns:
+        texts = table.after.get(kind)
+        if (texts is not None) != guarded:
+            continue
+        if texts is not None and not (out and out[-1].text in texts):
+            continue
+        m = pattern.match(source, pos)
+        if m is not None and m.end() > pos:
+            return kind, m.end()
+    return None
 
 
 def _cook(text, c, at):
@@ -554,28 +598,35 @@ def tokenize(source, table):
             pos += 1
             continue
 
-        for lit in table.literals:
-            if source.startswith(lit, pos):
-                at = byte_of(pos)
-                out.append(Token(LITERAL, lit, at, at + len(lit.encode())))
-                pos += len(lit)
-                _track_brackets(table, lit, open_)
-                break
-        else:
-            for kind, pattern in table.patterns:
-                m = pattern.match(source, pos)
-                if m is not None and m.end() > pos:
-                    text = source[pos:m.end()]
+        # A guarded type is tried ahead of the literals, because its guard exists to say
+        # that here this character is not the operator it usually spells.
+        hit = _first_match(table, source, pos, out, True)
+
+        if hit is None:
+            for lit in table.literals:
+                if source.startswith(lit, pos):
                     at = byte_of(pos)
-                    c = table.cook.get(kind)
-                    cooked = None if c is None else _cook(text, c, at)
-                    end = at + len(text.encode())
-                    out.append(Token(kind, text, at, end, cooked))
-                    pos = m.end()
-                    _track_brackets(table, text, open_)
+                    out.append(Token(LITERAL, lit, at, at + len(lit.encode())))
+                    pos += len(lit)
+                    _track_brackets(table, lit, open_)
                     break
             else:
-                raise ParseError(f"unexpected character `{source[pos]}`", byte_of(pos))
+                hit = _first_match(table, source, pos, out, False)
+                if hit is None:
+                    raise ParseError(
+                        f"unexpected character `{source[pos]}`", byte_of(pos)
+                    )
+            if hit is None:
+                continue
+
+        kind, stop = hit
+        text = source[pos:stop]
+        at = byte_of(pos)
+        c = table.cook.get(kind)
+        cooked = None if c is None else _cook(text, c, at)
+        out.append(Token(kind, text, at, at + len(text.encode()), cooked))
+        pos = stop
+        _track_brackets(table, text, open_)
 
     end = byte_of(n)
     if open_:

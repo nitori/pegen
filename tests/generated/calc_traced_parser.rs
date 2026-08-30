@@ -31,10 +31,13 @@ impl rt::HasState for Parser {
 // `non_snake_case` is allowed because synthetic rules are named `_loop0_1`, which becomes
 // the method `r__loop0_1`. Keeping the double underscore preserves the correspondence to
 // the IR — and to CPython's naming — which is worth more than satisfying the lint.
-#[allow(dead_code, unused_variables, unused_labels, non_snake_case, clippy::all)]
+// `unreachable_code` is for `error(…)`: the action diverges, so the `Ok(Some(…))`
+// around it is never reached — which is the point.
+#[allow(dead_code, unused_variables, unused_labels, unused_braces, unused_parens,
+        unreachable_code, non_snake_case, clippy::all)]
 impl Parser {
-    pub fn new(tokens: Vec<pegen::runtime::Token>) -> Self {
-        Parser { s: ParserState::new(tokens), ast: Ast::default(), m_r_expr: Default::default(), m_r_term: Default::default() }
+    pub fn new(source: &str, tokens: Vec<pegen::runtime::Token>) -> Self {
+        Parser { s: ParserState::new(source, tokens), ast: Ast::default(), m_r_expr: Default::default(), m_r_term: Default::default() }
     }
 
     fn m_r_expr(&mut self) -> &mut rt::MemoCache<ExprRef> {
@@ -48,7 +51,7 @@ impl Parser {
     /// Parse `source`, returning the tree the start rule produced.
     pub fn parse(source: &str) -> Result<Parsed, ParseError> {
         let tokens = tokenize(source, &TABLE)?;
-        let mut p = Self::new(tokens);
+        let mut p = Self::new(source, tokens);
         match p.r_start()? {
             Some(root) => Ok(Parsed { ast: p.ast, root }),
             None => Err(ParseError {
@@ -376,6 +379,7 @@ pub const TABLE: rt::TokenTable = rt::TokenTable {
     layout: None,
     brackets: &[],
     cook: &[],
+    after: &[],
 };
 
 /// `(kind, automaton)`. First match wins, so order is significant.

@@ -8,7 +8,7 @@
 //! See `PLAN.md` for the design.
 //!
 //! ```text
-//! grammar file ──► meta::lexer ──► meta::parser ──► meta::cst ──► ir::desugar ──► ir::Ir
+//! grammar file ──► meta::generated ──► meta::adapt ──► meta::cst ──► ir::desugar ──► ir::Ir
 //!                                                       │                           │
 //!                                                  ast::check                       │
 //!                                             (only with an `ast` block)            │
@@ -42,10 +42,10 @@ pub fn compile(source: &str) -> Result<Ir> {
 
     // Opt-in: with no `ast { … }` block there is nothing to check against, and the
     // actions stay opaque text.
-    let schema = match cst.ast.is_empty() {
+    let schema = match cst.ast().is_empty() {
         true => None,
         false => {
-            let schema = ast::Schema::build(&cst.ast)?;
+            let schema = ast::Schema::build(&cst.ast())?;
             ast::check::check(&cst, &schema)?;
             Some(schema)
         }

@@ -7,24 +7,10 @@
 //! It accepts the full PEP 617 surface even where later stages do not implement the
 //! semantics. Unimplemented constructs must fail at codegen, never here.
 
-use crate::diag::{Diagnostic, Result, Span};
-use crate::meta::cst::*;
-use crate::meta::lexer;
-use crate::meta::token::{TokKind, Token};
-
-/// Rule flags the front end recognises. `error` marks a rule that exists only to
-/// diagnose bad input; it is a flag rather than a name convention so a grammar cannot
-/// opt into it by accident.
-pub const KNOWN_FLAGS: &[&str] = &["memo", "error"];
-
-/// Regex flags a token pattern may carry; the set is owned by the regex module, which
-/// is what actually has to honour them.
-pub use crate::regex::KNOWN_FLAGS as KNOWN_REGEX_FLAGS;
-
-/// What a `lexer { … }` block may contain (`PLAN.md` §3, Axis B). Rejecting anything
-/// else is what lets the set grow later without an older grammar having silently meant
-/// something.
-pub const KNOWN_LEXER_MODES: &[&str] = &["indents", "strings", "brackets", "tokens"];
+use pegen::diag::{Diagnostic, Result, Span};
+use pegen::meta::cst::*;
+use pegen::meta::lexer;
+use pegen::meta::token::{TokKind, Token};
 
 pub fn parse(source: &str) -> Result<Grammar> {
     let tokens = lexer::lex(source)?;
@@ -134,10 +120,7 @@ impl<'a> Parser<'a> {
             metas.push(self.meta()?);
         }
 
-        let mut lexer = Vec::new();
-        let mut tokens = Vec::new();
-        let mut ast = Vec::new();
-        let mut rules = Vec::new();
+        let mut sections: Vec<Section> = Vec::new();
         while !self.at(TokKind::EndMarker) {
             // Stray NEWLINEs between rules are harmless.
             if self.eat(TokKind::Newline) {
@@ -146,9 +129,7 @@ impl<'a> Parser<'a> {
             // None of the block names is reserved: only the following `{` makes one a
             // block, so a grammar may still have rules with those names.
             if self.at_name("lexer") && self.peek_at(1).is_op("{") {
-                let (decls, defs) = self.lexer_block()?;
-                lexer.extend(decls);
-                tokens.extend(defs);
+                sections.push(Section::Lexer(self.lexer_block()?));
                 continue;
             }
             if self.at_name("tokens") && self.peek_at(1).is_op("{") {
@@ -159,31 +140,25 @@ impl<'a> Parser<'a> {
                 .note("wrap it: `lexer { tokens { … } }`"));
             }
             if self.at_name("ast") && self.peek_at(1).is_op("{") {
-                ast.extend(self.ast_block()?);
+                sections.push(Section::Ast(self.ast_block()?));
                 continue;
             }
-            rules.push(self.rule()?);
+            sections.push(Section::Rules(self.rule()?));
         }
 
-        if rules.is_empty() {
+        let end = self.peek().span;
+        let mut grammar =
+            Grammar { source: self.source.to_string(), metas, sections, span: start.to(end) };
+
+        if grammar.rules().is_empty() {
             return Err(Diagnostic::new(start, "grammar contains no rules"));
         }
 
         // Actions are only a DSL when there is a declared AST to check them against.
-        if !ast.is_empty() {
-            parse_actions(&mut rules)?;
+        if !grammar.ast().is_empty() {
+            pegen::meta::action::parse_all(&mut grammar.rules_mut())?;
         }
-
-        let end = self.peek().span;
-        Ok(Grammar {
-            source: self.source.to_string(),
-            metas,
-            lexer,
-            tokens,
-            ast,
-            rules,
-            span: start.to(end),
-        })
+        Ok(grammar)
     }
 
     /// ```text
@@ -193,13 +168,11 @@ impl<'a> Parser<'a> {
     ///
     /// Self-delimiting like the other blocks: braces suppress layout, so an entry ends
     /// where the next name begins.
-    fn lexer_block(&mut self) -> Result<(Vec<LexerDecl>, Vec<TokenDef>)> {
+    fn lexer_block(&mut self) -> Result<Vec<LexerEntry>> {
         let open = self.bump().span; // `lexer`
         self.expect_op("{")?;
 
-        let mut decls: Vec<LexerDecl> = Vec::new();
-        let mut tokens: Vec<TokenDef> = Vec::new();
-        let mut tokens_at: Option<Span> = None;
+        let mut entries: Vec<LexerEntry> = Vec::new();
 
         while !self.at_op("}") {
             // Braces suppress layout, so a NEWLINE inside the block means the lexer
@@ -208,36 +181,36 @@ impl<'a> Parser<'a> {
                 return Err(Diagnostic::new(open, "unterminated `lexer` block"));
             }
 
-            if self.at_name("tokens") && self.peek_at(1).is_op("{") {
-                let at = self.peek().span;
-                if tokens_at.is_some() {
-                    return Err(Diagnostic::new(at, "`tokens` is declared twice"));
+            let entry = match self.at_name("tokens") && self.peek_at(1).is_op("{") {
+                true => {
+                    let at = self.peek().span;
+                    let defs = self.token_block()?;
+                    if defs.is_empty() {
+                        return Err(Diagnostic::new(at, "`tokens` block is empty"));
+                    }
+                    LexerEntry::Tokens(defs)
                 }
-                tokens_at = Some(at);
-                tokens = self.token_block()?;
-                continue;
-            }
-
-            let decl = self.lexer_decl()?;
-            if decls.iter().any(|d| d.name() == decl.name()) {
+                false => self.lexer_decl()?,
+            };
+            if entries.iter().any(|e| e.name() == entry.name()) {
                 return Err(Diagnostic::new(
-                    decl.span(),
-                    format!("`{}` is declared twice", decl.name()),
+                    entry.span(),
+                    format!("`{}` is declared twice", entry.name()),
                 ));
             }
-            decls.push(decl);
+            entries.push(entry);
         }
 
         self.expect_op("}")?;
         self.eat(TokKind::Newline);
 
-        if decls.is_empty() && tokens_at.is_none() {
+        if entries.is_empty() {
             return Err(Diagnostic::new(open, "`lexer` block is empty"));
         }
-        Ok((decls, tokens))
+        Ok(entries)
     }
 
-    fn lexer_decl(&mut self) -> Result<LexerDecl> {
+    fn lexer_decl(&mut self) -> Result<LexerEntry> {
         let name = self.expect(TokKind::Name)?;
         match name.text.as_str() {
             "indents" => self.indents_decl(name.span),
@@ -247,73 +220,47 @@ impl<'a> Parser<'a> {
                 name.span,
                 format!("unknown lexer setting `{other}`"),
             )
-            .note(format!("known settings: {}", KNOWN_LEXER_MODES.join(", ")))),
+            .note("known settings: indents, strings, brackets, tokens")),
         }
     }
 
     /// `indents = python3`. A dialect name rather than a parameter list, because a name
     /// has a reference implementation to be checked against (`tokenizer.md` §5).
-    fn indents_decl(&mut self, name: Span) -> Result<LexerDecl> {
+    fn indents_decl(&mut self, name: Span) -> Result<LexerEntry> {
         self.expect_op("=")?;
         let value = self.expect(TokKind::Name)?;
 
-        if crate::dialect::indents(&value.text).is_none() {
+        if pegen::dialect::indents(&value.text).is_none() {
             return Err(Diagnostic::new(
                 value.span,
                 format!("unknown `indents` dialect `{}`", value.text),
             )
-            .note(format!("known dialects: {}", crate::dialect::indent_names())));
+            .note(format!("known dialects: {}", pegen::dialect::indent_names())));
         }
-        Ok(LexerDecl::Indents { dialect: value.text, span: name.to(value.span) })
+        Ok(LexerEntry::Indents { dialect: value.text, span: name.to(value.span) })
     }
 
     /// `strings = json`. The dialect contributes the token type as well as its escapes,
     /// so the two cannot drift apart.
-    fn strings_decl(&mut self, name: Span) -> Result<LexerDecl> {
+    fn strings_decl(&mut self, name: Span) -> Result<LexerEntry> {
         self.expect_op("=")?;
         let value = self.expect(TokKind::Name)?;
 
-        if crate::dialect::strings(&value.text).is_none() {
+        if pegen::dialect::strings(&value.text).is_none() {
             return Err(Diagnostic::new(
                 value.span,
                 format!("unknown `strings` dialect `{}`", value.text),
             )
-            .note(format!("known dialects: {}", crate::dialect::string_names())));
+            .note(format!("known dialects: {}", pegen::dialect::string_names())));
         }
-        Ok(LexerDecl::Strings { dialect: value.text, span: name.to(value.span) })
+        Ok(LexerEntry::Strings { dialect: value.text, span: name.to(value.span) })
     }
 
     /// `brackets = "()[]{}"` — consecutive characters, read as open/close pairs.
-    fn brackets_decl(&mut self, name: Span) -> Result<LexerDecl> {
+    fn brackets_decl(&mut self, name: Span) -> Result<LexerEntry> {
         self.expect_op("=")?;
         let text = self.expect(TokKind::String)?;
-        let span = name.to(text.span);
-
-        let chars: Vec<char> = unquote(&text.text).chars().collect();
-        if chars.is_empty() {
-            return Err(Diagnostic::new(text.span, "`brackets` names no delimiters"));
-        }
-        if !chars.len().is_multiple_of(2) {
-            return Err(Diagnostic::new(
-                text.span,
-                "`brackets` needs an even number of characters",
-            )
-            .note("each pair is an opening delimiter followed by its closing one"));
-        }
-
-        let mut pairs = Vec::new();
-        for pair in chars.chunks(2) {
-            let (open, close) = (pair[0], pair[1]);
-            if open == close {
-                return Err(Diagnostic::new(
-                    text.span,
-                    format!("`{open}` cannot be both the opening and closing delimiter"),
-                )
-                .note("nesting depth is not recoverable from a symmetric delimiter"));
-            }
-            pairs.push((open, close));
-        }
-        Ok(LexerDecl::Brackets { pairs, span })
+        Ok(LexerEntry::Brackets { text: text.text, span: name.to(text.span) })
     }
 
     /// ```text
@@ -360,19 +307,19 @@ impl<'a> Parser<'a> {
         Ok(AstDecl { name: name.text, variants, span })
     }
 
-    fn variant(&mut self, owner: &str) -> Result<Variant> {
+    fn variant(&mut self, _owner: &str) -> Result<Variant> {
         let start = self.peek().span;
 
         // `Name = (fields)` — a product, whose single variant takes the type's own name.
         if self.at_op("(") {
             let fields = self.field_list()?;
             let span = start.to(self.prev_span());
-            return Ok(Variant { name: owner.to_string(), fields, span });
+            return Ok(Variant { name: None, fields, span });
         }
 
         let name = self.expect(TokKind::Name)?;
         let fields = if self.at_op("(") { self.field_list()? } else { Vec::new() };
-        Ok(Variant { name: name.text, fields, span: start.to(self.prev_span()) })
+        Ok(Variant { name: Some(name.text), fields, span: start.to(self.prev_span()) })
     }
 
     fn field_list(&mut self) -> Result<Vec<Field>> {
@@ -445,8 +392,21 @@ impl<'a> Parser<'a> {
             patterns.push(self.pattern()?);
         }
 
-        let span = name.span.to(patterns.last().expect("at least one pattern").span);
-        Ok(TokenDef { name: name.text, patterns, span })
+        let mut span = name.span.to(patterns.last().expect("at least one pattern").span);
+        let mut after = Vec::new();
+        if self.at_name("after") {
+            self.bump();
+            loop {
+                let lit = self.expect(TokKind::String)?;
+                span = span.to(lit.span);
+                after.push(lit.text.clone());
+                if !self.eat_op("|") {
+                    break;
+                }
+            }
+        }
+
+        Ok(TokenDef { name: name.text, patterns, after, span })
     }
 
     /// A `Regex` token, split into its pattern and trailing flags.
@@ -455,23 +415,7 @@ impl<'a> Parser<'a> {
             return Err(self.err("expected a regex literal"));
         }
         let tok = self.bump();
-        let delim = tok.text.chars().next().expect("lexer keeps the delimiter");
-        let close = tok.text.rfind(delim).expect("lexer keeps the closing delimiter");
-
-        let regex = tok.text[delim.len_utf8()..close].to_string();
-        let flags = tok.text[close + delim.len_utf8()..].to_string();
-
-        for f in flags.chars() {
-            if !KNOWN_REGEX_FLAGS.contains(f) {
-                return Err(Diagnostic::new(
-                    tok.span,
-                    format!("unknown regex flag `{f}`"),
-                )
-                .note(format!("known flags: {KNOWN_REGEX_FLAGS}")));
-            }
-        }
-
-        Ok(Pattern { regex, flags, span: tok.span })
+        Ok(Pattern { text: tok.text, span: tok.span })
     }
 
     /// `meta: "@" NAME NEWLINE | "@" NAME NAME NEWLINE | "@" NAME STRING NEWLINE`
@@ -480,10 +424,10 @@ impl<'a> Parser<'a> {
         let name = self.expect(TokKind::Name)?;
 
         let value = match self.peek().kind {
-            TokKind::Name => Some(MetaValue::Name(self.bump().text)),
+            TokKind::Name => Some(MetaValue::MetaName(self.bump().text)),
             TokKind::String => {
                 let t = self.bump();
-                Some(MetaValue::String(unquote(&t.text)))
+                Some(MetaValue::MetaStr(t.text.clone()))
             }
             _ => None,
         };
@@ -538,12 +482,12 @@ impl<'a> Parser<'a> {
         let mut out = Vec::new();
         loop {
             let tok = self.expect(TokKind::Name)?;
-            if !KNOWN_FLAGS.contains(&tok.text.as_str()) {
+            if !pegen::ir::KNOWN_FLAGS.contains(&tok.text.as_str()) {
                 return Err(Diagnostic::new(
                     tok.span,
                     format!("unknown rule flag `{}`", tok.text),
                 )
-                .note(format!("known flags: {}", KNOWN_FLAGS.join(", "))));
+                .note(format!("known flags: {}", pegen::ir::KNOWN_FLAGS.join(", "))));
             }
             out.push(tok.text);
             if !self.eat_op(",") {
@@ -707,7 +651,7 @@ impl<'a> Parser<'a> {
         let atom = self.atom()?;
 
         if self.eat_op("?") {
-            return Ok(Item::Opt(atom));
+            return Ok(Item::Optional(atom));
         }
         if self.eat_op("*") {
             return Ok(Item::Repeat0(atom));
@@ -740,12 +684,7 @@ impl<'a> Parser<'a> {
             }
             TokKind::String => {
                 self.bump();
-                // Double quotes mark a soft keyword, single quotes a hard one.
-                let soft = t.text.starts_with('"');
-                Ok(Atom {
-                    kind: AtomKind::Literal { value: unquote(&t.text), soft },
-                    span: t.span,
-                })
+                Ok(Atom { kind: AtomKind::Literal { text: t.text.clone() }, span: t.span })
             }
             _ => Err(self.err("expected a rule name, token name, literal or `(`")),
         }
@@ -815,79 +754,4 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// Parse every action body as the action DSL, including those in nested groups.
-fn parse_actions(rules: &mut [Rule]) -> Result<()> {
-    fn walk(alts: &mut [Alt]) -> Result<()> {
-        for alt in alts {
-            if let Some(action) = &mut alt.action {
-                action.expr = Some(crate::meta::action::parse(&action.toks, action.span)?);
-            }
-            for item in &mut alt.items {
-                walk_item(&mut item.item)?;
-            }
-        }
-        Ok(())
-    }
 
-    fn walk_item(item: &mut Item) -> Result<()> {
-        match item {
-            Item::OptGroup(alts) => walk(alts),
-            Item::Opt(a) | Item::Repeat0(a) | Item::Repeat1(a) | Item::Forced(a) => walk_atom(a),
-            Item::Lookahead { atom, .. } => walk_atom(atom),
-            Item::Gather { sep, node } => {
-                walk_atom(sep)?;
-                walk_atom(node)
-            }
-            Item::Plain(a) => walk_atom(a),
-            Item::Cut => Ok(()),
-        }
-    }
-
-    fn walk_atom(atom: &mut Atom) -> Result<()> {
-        match &mut atom.kind {
-            AtomKind::Group(alts) => walk(alts),
-            _ => Ok(()),
-        }
-    }
-
-    for rule in rules {
-        walk(&mut rule.alts)?;
-    }
-    Ok(())
-}
-
-/// Strip quotes from a literal and resolve backslash escapes.
-pub(crate) fn unquote(raw: &str) -> String {
-    let body = if raw.len() >= 6 && (raw.starts_with("'''") || raw.starts_with("\"\"\"")) {
-        &raw[3..raw.len() - 3]
-    } else if raw.len() >= 2 {
-        &raw[1..raw.len() - 1]
-    } else {
-        raw
-    };
-
-    let mut out = String::with_capacity(body.len());
-    let mut chars = body.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match chars.next() {
-            Some('n') => out.push('\n'),
-            Some('t') => out.push('\t'),
-            Some('r') => out.push('\r'),
-            Some('0') => out.push('\0'),
-            Some('\\') => out.push('\\'),
-            Some('\'') => out.push('\''),
-            Some('"') => out.push('"'),
-            Some('\n') => {}
-            Some(other) => {
-                out.push('\\');
-                out.push(other);
-            }
-            None => out.push('\\'),
-        }
-    }
-    out
-}

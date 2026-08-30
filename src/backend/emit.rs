@@ -58,21 +58,6 @@ fn reject_unsupported(ir: &Ir) -> Result<()> {
         .note("rewrite the cycle so the recursion is direct, or use repetition"));
     }
 
-    // Ungated, one of these would run in the normal pass and reject valid input.
-    if let Some(rule) = ir.rules.iter().find(|r| r.second_pass_only) {
-        return Err(Diagnostic::new(
-            rule.span,
-            format!("rule `{}` is an error-recovery rule", rule.name),
-        )
-        .note(
-            "`(error)` rules must be gated to the second, error-reporting pass; the \
-             two-pass driver arrives in milestone 9",
-        )
-        .note(
-            "emitting one as an ordinary alternative would let it match during a normal \
-             parse and reject valid input",
-        ));
-    }
     Ok(())
 }
 
@@ -93,7 +78,8 @@ impl<'a, B: Backend> Emit<'a, B> {
         self.out
             .push_str(&self.b.prelude(self.ir, &memoised, self.types.as_ref()));
         let start = self.rule_ctx(self.ir.rule(self.ir.start));
-        self.out.push_str(&self.b.entry_point(&start));
+        let error_rules = self.ir.rules.iter().any(|r| r.second_pass_only);
+        self.out.push_str(&self.b.entry_point(&start, error_rules));
 
         for rule in &self.ir.rules {
             self.rule(rule)?;
@@ -159,6 +145,11 @@ impl<'a, B: Backend> Emit<'a, B> {
     fn rule(&mut self, rule: &Rule) -> Result<()> {
         let cx = self.rule_ctx(rule);
         self.out.push_str(&self.b.rule_open(&cx));
+        // An `(error)` rule exists only to diagnose bad input, so it must not be able to
+        // reject good input: it is inert until the second pass (`PLAN.md` §6.2).
+        if rule.second_pass_only {
+            self.out.push_str(&self.b.gate_error_rules());
+        }
         match is_loop(rule) {
             true => self.loop_body(rule)?,
             false => self.alts_body(rule)?,

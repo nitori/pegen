@@ -120,7 +120,7 @@ pub struct Schema {
 }
 
 impl Schema {
-    pub fn build(decls: &[cst::AstDecl]) -> Result<Schema> {
+    pub fn build(decls: &[&cst::AstDecl]) -> Result<Schema> {
         let mut by_type: HashMap<String, usize> = HashMap::new();
         for (i, d) in decls.iter().enumerate() {
             if SCALARS.contains(&d.name.as_str()) {
@@ -140,21 +140,23 @@ impl Schema {
         for (i, d) in decls.iter().enumerate() {
             let mut variants = Vec::with_capacity(d.variants.len());
             for (j, v) in d.variants.iter().enumerate() {
-                if let Some(&(prev, _)) = by_variant.get(&v.name) {
+                // A product writes no variant name, and takes the type's own.
+                let vname = v.name.clone().unwrap_or_else(|| d.name.clone());
+                if let Some(&(prev, _)) = by_variant.get(&vname) {
                     return Err(Diagnostic::new(
                         v.span,
-                        format!("duplicate variant `{}`", v.name),
+                        format!("duplicate variant `{vname}`"),
                     )
                     .note(format!("already declared in `{}`", decls[prev].name)));
                 }
-                by_variant.insert(v.name.clone(), (i, j));
+                by_variant.insert(vname.clone(), (i, j));
 
                 let mut fields: Vec<Field> = Vec::with_capacity(v.fields.len());
                 for f in &v.fields {
                     if fields.iter().any(|g| g.name == f.name) {
                         return Err(Diagnostic::new(
                             f.span,
-                            format!("duplicate field `{}` in `{}`", f.name, v.name),
+                            format!("duplicate field `{}` in `{vname}`", f.name),
                         ));
                     }
                     fields.push(Field {
@@ -163,7 +165,7 @@ impl Schema {
                         span: f.span,
                     });
                 }
-                variants.push(Variant { name: v.name.clone(), fields, span: v.span });
+                variants.push(Variant { name: vname, fields, span: v.span });
             }
             out.push(Decl { name: d.name.clone(), variants, span: d.span });
         }

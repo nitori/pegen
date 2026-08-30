@@ -12,13 +12,13 @@ use crate::meta::cst::*;
 
 /// Functions the DSL provides itself. Anything else in call position is an error until
 /// externs land.
-const BUILTINS: &[&str] = &["flatten"];
+const BUILTINS: &[&str] = &["flatten", "raw", "None", "error"];
 
 pub fn check(grammar: &Grammar, schema: &Schema) -> Result<()> {
-    let rules: HashSet<&str> = grammar.rules.iter().map(|r| r.name.as_str()).collect();
+    let rules: HashSet<&str> = grammar.rules().iter().map(|r| r.name.as_str()).collect();
 
     let mut rule_ty: HashMap<&str, Ty> = HashMap::new();
-    for rule in &grammar.rules {
+    for rule in grammar.rules() {
         let ty = match &rule.ty {
             Some(a) => schema.resolve_annotation(&a.text, a.span)?,
             None => Ty::Unknown,
@@ -27,7 +27,7 @@ pub fn check(grammar: &Grammar, schema: &Schema) -> Result<()> {
     }
 
     let c = Checker { exprs: Exprs { schema }, rules, rule_ty };
-    for rule in &grammar.rules {
+    for rule in grammar.rules() {
         let want = &c.rule_ty[rule.name.as_str()];
         for alt in &rule.alts {
             let got = c.alt_ty(alt, want)?;
@@ -119,7 +119,7 @@ impl<'a> Checker<'a> {
         Ok(match item {
             Item::Plain(a) => self.atom_ty(a)?,
             Item::Forced(a) => self.atom_ty(a)?,
-            Item::Opt(a) => self.atom_ty(a)?.opt(),
+            Item::Optional(a) => self.atom_ty(a)?.opt(),
             Item::OptGroup(alts) => self.alts_ty(alts)?.opt(),
             Item::Repeat0(a) | Item::Repeat1(a) => self.atom_ty(a)?.list(),
             Item::Gather { node, .. } => self.atom_ty(node)?.list(),
@@ -163,7 +163,7 @@ impl<'a> Exprs<'a> {
         match &e.kind {
             ExprKind::Var(n) => self.var_ty(n, e.span, env),
             ExprKind::Apply { name, args } => self.apply_ty(name, args, e.span, env),
-            ExprKind::Field { base, name } => {
+            ExprKind::Attr { base, name } => {
                 let base_ty = self.ty(base, env)?;
                 self.field_ty(&base_ty, name, e.span)
             }
@@ -195,6 +195,10 @@ impl<'a> Exprs<'a> {
             }
             ExprKind::Concat(l, r) => {
                 let (lt, rt) = (self.ty(l, env)?, self.ty(r, env)?);
+                // Strings join too, which is what lets a diagnosis quote the input.
+                if matches!(lt, Ty::Scalar("string")) || matches!(rt, Ty::Scalar("string")) {
+                    return unify(&lt, &rt, e.span, "++");
+                }
                 for (side, ty) in [(l, &lt), (r, &rt)] {
                     if !matches!(ty, Ty::List(_) | Ty::Unknown) {
                         return Err(Diagnostic::new(
@@ -336,6 +340,45 @@ impl<'a> Exprs<'a> {
                 ));
             }
             return Ok(Ty::Node(decl.name.clone()));
+        }
+
+        // Reports a diagnosis and abandons the parse, so it stands in for any type —
+        // an `(error)` rule is declared to produce whatever it is diagnosing.
+        if name == "error" {
+            let arg = match args {
+                [a] if a.name.is_none() => a,
+                _ => return Err(Diagnostic::new(span, "`error` takes one message")),
+            };
+            return match self.ty(&arg.value, env)? {
+                Ty::Scalar("string") | Ty::Unknown => Ok(Ty::Unknown),
+                other => Err(Diagnostic::new(
+                    arg.value.span,
+                    format!("`error` needs a string message, but this is `{other}`"),
+                )),
+            };
+        }
+
+        // An optional field that is deliberately absent. `Opt(Unknown)` rather than a
+        // fresh type variable, since assignability already treats `Unknown` as agreeing
+        // in both directions.
+        if name == "None" {
+            if !args.is_empty() {
+                return Err(Diagnostic::new(span, "`None` takes no arguments"));
+            }
+            return Ok(Ty::Opt(Box::new(Ty::Unknown)));
+        }
+
+        // The source an alternative matched, which no reconstruction from tokens can
+        // recover: an action body carried through to a target language must keep the
+        // spacing the author wrote, or `->` comes back as two tokens.
+        if name == "raw" {
+            if !args.is_empty() {
+                return Err(Diagnostic::new(
+                    span,
+                    "`raw` takes no arguments; it is the source this alternative matched",
+                ));
+            }
+            return Ok(Ty::Scalar("string"));
         }
 
         if name == "flatten" {

@@ -163,31 +163,62 @@ from {rt} import (
 
 
 class {name}:
-    def __init__(self, tokens):
-        self.s = ParserState(tokens)
+    def __init__(self, source, tokens):
+        self.s = ParserState(source, tokens)
 {init}"
         )
     }
 
-    fn entry_point(&self, start: &RuleCtx) -> String {
+    fn entry_point(&self, start: &RuleCtx, error_rules: bool) -> String {
         let method = &start.method;
+        let name = &self.opts.parser_name;
         let ok = match self.typed {
             true => "Parsed(p.ast, root)",
             false => "root",
         };
 
-        format!(
-            "
+        if !error_rules {
+            return format!(
+                "
     @staticmethod
     def parse(source):
         \"\"\"Parse `source`, returning the tree the start rule produced.\"\"\"
-        p = {}(tokenize(source, TABLE))
+        p = {name}(source, tokenize(source, TABLE))
         root = p.{method}()
         if root is None:
             raise ParseError(\"syntax error\", p.s.byte_pos())
         return {ok}
-",
-            self.opts.parser_name
+"
+            );
+        }
+
+        format!(
+            "
+    @staticmethod
+    def parse(source):
+        \"\"\"Parse `source`, returning the tree the start rule produced.
+
+        Two passes (`PLAN.md` §6.2). The first runs with the grammar's `(error)` rules
+        inert, so they cannot reject input this parser should accept. Only if it fails do
+        they run, to say something better than \"syntax error\" — and if they have nothing
+        to say, the first pass's own report stands, so a bad `(error)` rule cannot make a
+        message worse.
+        \"\"\"
+        p = {name}(source, tokenize(source, TABLE))
+        try:
+            root = p.{method}()
+        except ParseError as e:
+            fallback = e
+        else:
+            if root is not None:
+                return {ok}
+            fallback = ParseError(\"syntax error\", p.s.furthest_pos())
+
+        q = {name}(source, tokenize(source, TABLE))
+        q.s.error_rules_enabled = True
+        q.{method}()
+        raise fallback
+"
         )
     }
 
@@ -237,6 +268,15 @@ class {name}:
             })
             .collect::<Vec<_>>()
             .join(", ");
+        let after = t
+            .after
+            .iter()
+            .map(|(k, texts)| {
+                let texts = texts.iter().map(|s| py_str(s)).collect::<Vec<_>>().join(", ");
+                format!("({k}, ({texts},))")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
 
         format!(
             "
@@ -270,8 +310,11 @@ BRACKETS = [{brackets}]
 # second dialect in the family changes this table and nothing else.
 COOK = [{cook}]
 
+# `(kind, texts)` the preceding token may have had for a guarded type to be tried.
+AFTER = [{after}]
+
 TABLE = TokenTable(
-    TOKEN_NAMES, TOKEN_PATTERNS, SKIP_PATTERNS, LITERALS, LAYOUT, BRACKETS, COOK
+    TOKEN_NAMES, TOKEN_PATTERNS, SKIP_PATTERNS, LITERALS, LAYOUT, BRACKETS, COOK, AFTER
 )
 "
         )
@@ -280,6 +323,10 @@ TABLE = TokenTable(
     // ---- rules --------------------------------------------------------------
 
     /// Trace goes outermost, to report the call the memo would otherwise serve silently.
+    fn gate_error_rules(&self) -> String {
+        "        if not self.s.error_rules_enabled:\n            return None\n".to_string()
+    }
+
     fn rule_open(&self, cx: &RuleCtx) -> String {
         let mut out = String::from("\n");
         if cx.trace {

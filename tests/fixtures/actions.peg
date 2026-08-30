@@ -8,8 +8,14 @@
 
 lexer {
     tokens {
-        NAME   = /[A-Za-z_][A-Za-z0-9_]*/
+        # The Latin-1 letters are in reach, so a name can put multi-byte text ahead of a
+        # `raw()` capture and catch a byte offset used as a character index. A full
+        # `\p{Alphabetic}` would do the same and compile to four times the DFA.
+        NAME   = /[A-Za-z_\xc0-\xff][A-Za-z0-9_\xc0-\xff]*/
         NUMBER = /[0-9]+/
+        # One character at a time, so `->` is two tokens and rebuilding a source slice
+        # from them would visibly lose.
+        OPERATOR = /[-+*\/<>=!&|.]/
         skip   = /[ \t\r\n]+/
     }
 }
@@ -19,10 +25,12 @@ ast {
 
     item = Let(string name, expr value)
          | Group(item* items)
+         | Maybe(expr? value)
 
     expr = Num(string value)
          | Ref(string name)
          | Call(string name, expr* args)
+         | Verbatim(string text)
 
     binding = (string key, expr value)
 }
@@ -33,6 +41,10 @@ start[module]: a=item* $ { module(items: a) }
 item[item]:
     | 'let' n=NAME '=' v=[expr] { Let(name: n.text, value: v ?? Num(value: "0")) }
     | 'group' '{' a=group_items '}' { Group(items: a) }
+    # `None()` fills an optional field that is deliberately absent — the counterpart to
+    # `??`, which supplies a value instead.
+    | 'maybe' v=expr { Maybe(value: v) }
+    | 'maybe' { Maybe(value: None()) }
 
 # `flatten` turns a list of lists into a list — the one shape that needs a builtin.
 group_items[item*]: a=item_run+ { flatten(a) }
@@ -43,7 +55,20 @@ item_run[item*]: a=item+ { a }
 # input, so a malformed call is an error rather than a bare name called `call`.
 expr[expr]:
     | 'call' ~ n=NAME '(' a=[args] ')' { Call(name: n.text, args: a ?? []) }
+    | 'quote' ~ '(' a=quoted ')' { a }
     | atom
+
+# `raw()` is the source the alternative matched, spacing and all. Rebuilding it from the
+# tokens would not do: `->` would come back as two of them, and an action body carried
+# through to a target language has to survive verbatim.
+quoted[expr]: token_run { Verbatim(text: raw()) }
+
+token_run[string*]: a=quote_atom+ { a }
+
+quote_atom[string]:
+    | a=NAME { a.text }
+    | a=NUMBER { a.text }
+    | !')' a=OPERATOR { a.text }
 
 # `::` prepends one value to a list; `++` joins two.
 consed[expr*]: 'pair' h=atom t=args { h :: t }

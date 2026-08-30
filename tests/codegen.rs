@@ -9,6 +9,8 @@
 
 use pegen::backend::rust::Options;
 
+mod oracle;
+
 mod json {
     include!("generated/json_parser.rs");
 }
@@ -35,6 +37,17 @@ mod actions {
 
 mod blocks {
     include!("generated/blocks_parser.rs");
+}
+
+/// `(error)` rules and the two-pass driver — milestone 9.
+mod errors {
+    include!("generated/errors_parser.rs");
+}
+
+/// The grammar of grammar files, parsed by a parser pegen generated from it — milestone
+/// 8. The bootstrap in `src/meta` stays as the oracle it is checked against.
+mod meta_gen {
+    include!("generated/meta_parser.rs");
 }
 
 // ---- generated parsers actually parse ---------------------------------------
@@ -433,6 +446,39 @@ fn optional_items_are_absent_from_the_tree_when_unmatched() {
 
 // ---- the action DSL, compiled and run ---------------------------------------
 
+/// `raw()` yields the source an alternative matched, spacing included.
+///
+/// The point is what a reconstruction from tokens would get wrong. `OPERATOR` matches one
+/// character, so `->` is two tokens and joining them with spaces gives `- >`, which is no
+/// longer the arrow the author wrote. An action body carried through to a target language
+/// is exactly this problem, which is why `meta.peg` needs it.
+#[test]
+fn raw_captures_the_source_and_not_a_reconstruction() {
+    let text_of = |src: &str| -> String {
+        let p = actions::Parser::parse(src).unwrap_or_else(|e| panic!("{src:?}: {e}"));
+        let items = &p.ast[p.root].items;
+        let actions::ItemKind::Let { value, .. } = p.ast[items[0]].kind else {
+            panic!("expected a let")
+        };
+        match &p.ast[value].kind {
+            actions::ExprKind::Verbatim { text } => text.clone(),
+            other => panic!("expected a verbatim, got {other:?}"),
+        }
+    };
+
+    // Adjacency a token join would lose: each of these is two or three `OPERATOR`s.
+    assert_eq!(text_of("let x = quote(a->b)"), "a->b");
+    assert_eq!(text_of("let x = quote(x<-1)"), "x<-1");
+    // `=` is punctuation the grammar also quotes as `'='`. It still arrives as an
+    // `OPERATOR`, because a declared type that matches it in full leaves it out of the
+    // literal set — otherwise quoting it elsewhere would remove it from its own type.
+    assert_eq!(text_of("let x = quote(x!=1)"), "x!=1");
+    assert_eq!(text_of("let x = quote(a<*>b)"), "a<*>b");
+    // Spacing the author chose, kept exactly — neither collapsed nor inserted.
+    assert_eq!(text_of("let x = quote(a  +   b)"), "a  +   b");
+    assert_eq!(text_of("let x = quote(a.b.c)"), "a.b.c");
+}
+
 #[test]
 fn a_default_supplies_a_value_when_the_optional_did_not_match() {
     // `v=[expr] { Let(name: …, value: v ?? Num(value: "0")) }`
@@ -609,6 +655,24 @@ fn regenerating_is_byte_identical() {
             &plain,
             "tests/generated/actions_parser.rs",
         ),
+        (
+            include_str!("../grammar/blocks.peg"),
+            include_str!("generated/blocks_parser.rs"),
+            &plain,
+            "tests/generated/blocks_parser.rs",
+        ),
+        (
+            include_str!("../grammar/meta.peg"),
+            include_str!("generated/meta_parser.rs"),
+            &plain,
+            "tests/generated/meta_parser.rs",
+        ),
+        (
+            include_str!("fixtures/errors.peg"),
+            include_str!("generated/errors_parser.rs"),
+            &plain,
+            "tests/generated/errors_parser.rs",
+        ),
     ] {
         let fresh = pegen::generate_rust(grammar, opts).expect("grammar should generate");
         assert_eq!(fresh, generated, "{path} is stale — see tests/generated/README.md");
@@ -642,15 +706,68 @@ fn a_non_left_recursive_grammar_is_not_flagged() {
 #[test]
 fn unsupported_constructs_fail_at_codegen_not_at_parse() {
     // The front end parses the full surface; the backend is what draws the line.
-    for (src, expected) in [
-        ("start: INDENT 'a'\n", "unknown token type"),
-        // Ungated, this would run in the normal pass and reject valid input.
-        ("start: NAME | bad\nbad (error): NUMBER\n", "error-recovery rule"),
-    ] {
-        assert!(pegen::compile(src).is_ok(), "{src:?} should still parse");
-        let err = pegen::generate_rust(src, &Options::default()).unwrap_err();
-        assert!(err.msg.contains(expected), "expected {expected:?}, got: {}", err.msg);
+    let src = "start: INDENT 'a'\n";
+    assert!(pegen::compile(src).is_ok(), "{src:?} should still parse");
+    let err = pegen::generate_rust(src, &Options::default()).unwrap_err();
+    assert!(err.msg.contains("unknown token type"), "got: {}", err.msg);
+}
+
+// ---- error recovery -----------------------------------------------------------
+
+/// The message a grammar's `(error)` rules produce, or the tree if it parsed.
+fn errors_result(src: &str) -> Result<String, String> {
+    match errors::Parser::parse(src) {
+        Ok(p) => Ok(p.dump()),
+        Err(e) => Err(e.to_string()),
     }
+}
+
+/// An `(error)` rule must not be able to reject input the grammar accepts.
+///
+/// `shadowing` is `start`'s *first* alternative and matches the same `NAME` the last one
+/// does. Ungated it would win every time, so this passing is the gate working rather than
+/// an accident of ordering.
+#[test]
+fn error_rules_are_inert_during_a_parse_that_succeeds() {
+    assert_eq!(errors_result("hi").unwrap(), r#"(Named name="hi")"#);
+    assert_eq!(
+        errors_result("(hi)").unwrap(),
+        r#"(Wrapped inner=(Named name="hi"))"#
+    );
+}
+
+#[test]
+fn an_error_rule_diagnoses_what_the_first_pass_could_not() {
+    assert_eq!(
+        errors_result("42").unwrap_err(),
+        "expected a name, found the number `42` at byte 0"
+    );
+    assert_eq!(errors_result("(hi").unwrap_err(), "`(` is never closed at byte 0");
+}
+
+/// With nothing to say, the first pass's own report stands — a bad `(error)` rule must
+/// not be able to make a message worse (`PLAN.md` §6.2).
+#[test]
+fn an_undiagnosed_failure_falls_back_to_the_first_pass() {
+    assert_eq!(errors_result(")").unwrap_err(), "syntax error at byte 0");
+    // Byte 1, not 0: the fallback is where the first pass ran out, not where it started.
+    assert_eq!(errors_result("(42)").unwrap_err(), "syntax error at byte 1");
+}
+
+/// A grammar with no `(error)` rule gets the plain one-pass driver, so nothing pays for
+/// a feature it does not use.
+#[test]
+fn the_second_pass_is_emitted_only_where_it_is_used() {
+    let with = pegen::generate_rust(
+        include_str!("fixtures/errors.peg"),
+        &Options::default(),
+    )
+    .unwrap();
+    let without =
+        pegen::generate_rust(include_str!("../grammar/json.peg"), &Options::default()).unwrap();
+
+    assert!(with.contains("error_rules_enabled = true"));
+    assert!(!without.contains("error_rules_enabled"));
 }
 
 // ---- layout and brackets ------------------------------------------------------
@@ -746,6 +863,213 @@ fn layout_and_bracket_failures_are_reported_where_they_happen() {
     ] {
         let err = blocks::Parser::parse(src).unwrap_err();
         assert!(err.msg.contains(expected), "for {src:?}: {}", err.msg);
+    }
+}
+
+/// What the bootstrap lexer calls each token, for comparison with a generated stream.
+///
+/// A NEWLINE's text is dropped on both sides: the bootstrap gives it `"\n"` and the
+/// runtime leaves it empty, which no rule can observe — NEWLINE is matched and
+/// discarded, never read — and an error message quoting a literal newline would be worse
+/// than one quoting nothing.
+fn bootstrap_labels(src: &str) -> Vec<(String, String)> {
+    use pegen::meta::token::TokKind;
+    pegen::meta::lexer::lex(src)
+        .expect("the bootstrap lexer accepts these")
+        .iter()
+        .map(|t| {
+            if t.kind == TokKind::Newline {
+                return ("NEWLINE".to_string(), String::new());
+            }
+            let label = match t.kind {
+                TokKind::Name => "NAME",
+                TokKind::Number => "NUMBER",
+                TokKind::String => "STRING",
+                TokKind::Regex => "REGEX",
+                TokKind::Op => "OP",
+                TokKind::Newline => "NEWLINE",
+                TokKind::Indent => "INDENT",
+                TokKind::Dedent => "DEDENT",
+                TokKind::EndMarker => "END",
+            };
+            (label.to_string(), t.text.clone())
+        })
+        .collect()
+}
+
+/// The same, from the parser pegen generated out of `meta.peg`. Punctuation the grammar
+/// mentions arrives as a literal rather than as `OP`, which is a difference in how the
+/// two tokenisers *label* a character, not in where they cut the input.
+fn generated_labels(src: &str) -> Vec<(String, String)> {
+    use pegen::runtime::{TokenKind, tokenize};
+    tokenize(src, &meta_gen::TABLE)
+        .expect("the generated tokeniser accepts these")
+        .iter()
+        .map(|t| {
+            let label = match t.kind {
+                TokenKind::Type(k) => meta_gen::TABLE.names[k as usize],
+                TokenKind::Literal => "OP",
+                TokenKind::EndMarker => "END",
+            };
+            (label.to_string(), t.text.clone())
+        })
+        .collect()
+}
+
+/// Two trees, compared where they first diverge. A whole `meta.peg` dump is 60KB, and
+/// printing both of them says nothing a reader can act on.
+fn assert_same_tree(what: &str, theirs: &str, ours: &str) {
+    if theirs == ours {
+        return;
+    }
+    let at = theirs
+        .char_indices()
+        .zip(ours.char_indices())
+        .find(|((_, a), (_, b))| a != b)
+        .map(|((i, _), _)| i)
+        .unwrap_or_else(|| theirs.len().min(ours.len()));
+
+    let from = theirs[..at].char_indices().rev().nth(90).map_or(0, |(i, _)| i);
+    let win = |s: &str| {
+        let end = s[at.min(s.len())..].char_indices().nth(90).map_or(s.len(), |(i, _)| at + i);
+        s[from..end].to_string()
+    };
+    panic!(
+        "{what}: trees differ at byte {at}\n  bootstrap: …{}…\n  generated: …{}…",
+        win(theirs),
+        win(ours)
+    );
+}
+
+/// Every grammar in the tree, plus the file that describes them all.
+const GRAMMARS: [(&str, &str); 6] = [
+    ("meta.peg", include_str!("../grammar/meta.peg")),
+    ("json.peg", include_str!("../grammar/json.peg")),
+    ("calc.peg", include_str!("../grammar/calc.peg")),
+    ("expr.peg", include_str!("../grammar/expr.peg")),
+    ("blocks.peg", include_str!("../grammar/blocks.peg")),
+    ("actions.peg", include_str!("fixtures/actions.peg")),
+];
+
+/// **Milestone 8's gate.** The parser pegen generated from `grammar/meta.peg` builds the
+/// same tree as the hand-written bootstrap, for every grammar in the tree — including
+/// `meta.peg` itself, which is the parser reading its own source.
+///
+/// Compared as dumps rather than as values, because the two are different Rust types by
+/// construction: one is an arena of generated nodes, the other the hand-written CST. The
+/// format is `backend::dump`'s, which neither side chooses, so a difference here is a
+/// parsing difference and never a formatting one.
+#[test]
+fn the_generated_meta_parser_matches_the_bootstrap() {
+    for (name, src) in GRAMMARS {
+        let theirs = oracle::dump::dump(&oracle::parser::parse(src).expect("the bootstrap accepts these"));
+        let ours = meta_gen::Parser::parse(src)
+            .unwrap_or_else(|e| panic!("{name}: the generated parser rejected it: {e}"))
+            .dump();
+        assert_same_tree(name, &theirs, &ours);
+    }
+}
+
+/// The same, over the shapes no `.peg` in the tree happens to contain — so the gate above
+/// is not merely a check that six files avoid the awkward corners.
+#[test]
+fn the_generated_meta_parser_agrees_on_awkward_grammars() {
+    for src in [
+        // Every item form, including the ones only `python.gram` uses.
+        "f: a? b* c+ ','.d+ &e !g ~ &&h [i j] (k | l)\n",
+        "f: a\n    | b\n    | c\n",
+        "f[t*] (memo, error): x=a y[u]=b { A(x: x, y: y) }\n",
+        "f: a $ { x }\n",
+        "f: a $\n",
+        // Metas in all three forms, including a triple-quoted one.
+        "@simple\n@named value\n@quoted \"text\"\nf: a\n",
+        "@subheader \"\"\"\nline one\n\"\"\"\nf: a\n",
+        // An `ast` block with a product, a sum and an enumeration.
+        "ast { P = (string k, V* vs)\n V = A(string s) | B\n }\nf: a\n",
+        // A lexer block with every entry, and a guarded token type.
+        "lexer { indents = python3 brackets = \"()\" strings = json\n\
+         tokens { A = /a/ | /b/i B = @c@ after '=' | '|' skip = /[ ]+/ } }\nf: A\n",
+        // A regex whose delimiter is escaped — the literal keeps the backslash, and only
+        // desugaring takes it off.
+        "lexer { tokens { A = /a\\/b/ } }\nf: A\n",
+        // Actions whose spacing a token join would lose, and nested brackets inside one.
+        "f: a { x->y }\n",
+        "f: a { self.ast.alloc(x) }\n",
+        "f: a { x if op == \"}\" else \"{\" }\n",
+        "f: a {}\n",
+        "f: a\ng: f\n",
+    ] {
+        let theirs = oracle::dump::dump(&oracle::parser::parse(src).expect("the bootstrap accepts these"));
+        let ours = meta_gen::Parser::parse(src)
+            .unwrap_or_else(|e| panic!("the generated parser rejected {src:?}: {e}"))
+            .dump();
+        assert_same_tree(&format!("{src:?}"), &theirs, &ours);
+    }
+}
+
+/// A diagnostic the bootstrap produces by hand, reproduced by a rule in the grammar.
+///
+/// This is what `(error)` rules are for, and what a replacement for `src/meta/parser.rs`
+/// would otherwise silently drop: a message no grammar rule accounts for.
+#[test]
+fn the_generated_meta_parser_diagnoses_a_misplaced_tokens_block() {
+    let src = "tokens { A = /a/ }\nstart: A\n";
+    let expected = "`tokens` must be declared inside a `lexer { … }` block";
+
+    let theirs = oracle::parser::parse(src).expect_err("the bootstrap rejects this");
+    assert!(theirs.msg.contains(expected), "bootstrap said: {}", theirs.msg);
+
+    let ours = meta_gen::Parser::parse(src).expect_err("the generated parser rejects it too");
+    assert!(ours.msg.contains(expected), "generated said: {}", ours.msg);
+}
+
+/// Milestone 8's gate: the tokeniser generated from `grammar/meta.peg` cuts a grammar
+/// file exactly where the hand-written bootstrap does.
+///
+/// This is the check the `after` guard exists for. `/` is division and `@` introduces a
+/// meta everywhere except directly after `=` or `|`, and getting that wrong shows up
+/// here as a whole file lexing differently.
+#[test]
+fn the_generated_meta_tokeniser_matches_the_bootstrap() {
+    let files = [
+        ("meta.peg", include_str!("../grammar/meta.peg")),
+        ("json.peg", include_str!("../grammar/json.peg")),
+        ("calc.peg", include_str!("../grammar/calc.peg")),
+        ("expr.peg", include_str!("../grammar/expr.peg")),
+        ("blocks.peg", include_str!("../grammar/blocks.peg")),
+        ("actions.peg", include_str!("fixtures/actions.peg")),
+    ];
+
+    for (name, src) in files {
+        let (theirs, ours) = (bootstrap_labels(src), generated_labels(src));
+        assert_eq!(theirs.len(), ours.len(), "{name}: token count differs");
+        for (i, (t, o)) in theirs.iter().zip(&ours).enumerate() {
+            assert_eq!(t, o, "{name}: token {i} differs");
+        }
+    }
+}
+
+/// The lexical corners no `.peg` in the tree happens to contain.
+#[test]
+fn the_generated_meta_tokeniser_agrees_on_the_awkward_cases() {
+    for src in [
+        // `@…@` is a regex only after `=`; elsewhere `@` introduces a meta. Getting this
+        // wrong is invisible in every grammar here, since none uses the `@` form.
+        "lexer { tokens { A = @https?://x@ } }\nstart: A\n",
+        "lexer { tokens { A = @foo|bar@i } }\nstart: A\n",
+        "@header \"x\"\nstart: NAME\n",
+        // `/` after a name is division inside an action, not the start of a pattern.
+        "start: a=NAME { a / 2 }\n",
+        "start: a=NAME { a @ b }\n",
+        // Alternation between patterns: the second is guarded by `|`, not by `=`.
+        "lexer { tokens { A = /a/ | /b/ } }\nstart: A\n",
+        "lexer { tokens { A = /[0-9]+/ skip = /[ ]+/ } }\nstart: A\n",
+        // Numbers: a dot is a fraction only when a digit follows, so `sep.item+` splits.
+        "start: ','.item+\n",
+        "start: a=NUMBER { 1.5 }\n",
+    ] {
+        let (theirs, ours) = (bootstrap_labels(src), generated_labels(src));
+        assert_eq!(theirs, ours, "for {src:?}");
     }
 }
 

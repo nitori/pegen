@@ -13,17 +13,79 @@ pub struct Grammar {
     /// source rather than reconstruct it.
     pub source: String,
     pub metas: Vec<Meta>,
+    /// Blocks and rules in the order written. One list per kind would lose that order,
+    /// and a tree that claims to be the grammar as written cannot afford to.
+    pub sections: Vec<Section>,
+    pub span: Span,
+}
+
+impl Grammar {
     /// Empty when the grammar declares no `lexer { … }` block, which is what leaves the
     /// tokeniser stateless.
-    pub lexer: Vec<LexerDecl>,
-    /// Empty when the `lexer { … }` block declares no `tokens { … }`, which selects the
+    pub fn lexer(&self) -> Vec<&LexerEntry> {
+        self.sections
+            .iter()
+            .filter_map(|s| match s {
+                Section::Lexer(entries) => Some(entries.iter()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    /// Empty when no `lexer { … }` block declares `tokens { … }`, which selects the
     /// built-in token set.
-    pub tokens: Vec<TokenDef>,
+    pub fn tokens(&self) -> Vec<&TokenDef> {
+        self.lexer()
+            .into_iter()
+            .filter_map(|e| match e {
+                LexerEntry::Tokens(defs) => Some(defs.iter()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
     /// Empty when the grammar declares no `ast { … }` block, which is what makes action
     /// checking opt-in.
-    pub ast: Vec<AstDecl>,
-    pub rules: Vec<Rule>,
-    pub span: Span,
+    pub fn ast(&self) -> Vec<&AstDecl> {
+        self.sections
+            .iter()
+            .filter_map(|s| match s {
+                Section::Ast(decls) => Some(decls.iter()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    pub fn rules(&self) -> Vec<&Rule> {
+        self.sections
+            .iter()
+            .filter_map(|s| match s {
+                Section::Rules(r) => Some(r),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn rules_mut(&mut self) -> Vec<&mut Rule> {
+        self.sections
+            .iter_mut()
+            .filter_map(|s| match s {
+                Section::Rules(r) => Some(r),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// One top-level block or rule.
+#[derive(Clone, Debug)]
+pub enum Section {
+    Lexer(Vec<LexerEntry>),
+    Ast(Vec<AstDecl>),
+    Rules(Rule),
 }
 
 /// One flag of a `lexer { … }` block — a structural mode (`PLAN.md` §3, Axis B).
@@ -31,29 +93,33 @@ pub struct Grammar {
 /// These are stateful algorithms rather than patterns, which is why they are declared
 /// as named dialects and implemented by hand in each runtime.
 #[derive(Clone, Debug)]
-pub enum LexerDecl {
+pub enum LexerEntry {
     /// `indents = python3` — the dialect name as written, resolved when desugaring.
     Indents { dialect: String, span: Span },
     /// `strings = json`
     Strings { dialect: String, span: Span },
-    /// `brackets = "()[]{}"`
-    Brackets { pairs: Vec<(char, char)>, span: Span },
+    /// `brackets = "()[]{}"` — the string as written; pairing it up is an interpretation.
+    Brackets { text: String, span: Span },
+    /// `tokens { … }`
+    Tokens(Vec<TokenDef>),
 }
 
-impl LexerDecl {
+impl LexerEntry {
     pub fn span(&self) -> Span {
         match self {
-            LexerDecl::Indents { span, .. }
-            | LexerDecl::Strings { span, .. }
-            | LexerDecl::Brackets { span, .. } => *span,
+            LexerEntry::Indents { span, .. }
+            | LexerEntry::Strings { span, .. }
+            | LexerEntry::Brackets { span, .. } => *span,
+            LexerEntry::Tokens(defs) => defs.first().map(|d| d.span).unwrap_or_default(),
         }
     }
 
     pub fn name(&self) -> &'static str {
         match self {
-            LexerDecl::Indents { .. } => "indents",
-            LexerDecl::Strings { .. } => "strings",
-            LexerDecl::Brackets { .. } => "brackets",
+            LexerEntry::Indents { .. } => "indents",
+            LexerEntry::Strings { .. } => "strings",
+            LexerEntry::Brackets { .. } => "brackets",
+            LexerEntry::Tokens(_) => "tokens",
         }
     }
 }
@@ -63,15 +129,18 @@ impl LexerDecl {
 pub struct TokenDef {
     pub name: String,
     pub patterns: Vec<Pattern>,
+    /// `after '=' | '|'` — literal texts the preceding token must have had for these
+    /// patterns to be tried at all. Empty means unguarded.
+    pub after: Vec<String>,
     pub span: Span,
 }
 
-/// A regex literal, with delimiters stripped and `\<delim>` already resolved.
+/// A regex literal as the lexer produced it.
 #[derive(Clone, Debug)]
 pub struct Pattern {
-    pub regex: String,
-    /// Trailing flag letters, e.g. `i`.
-    pub flags: String,
+    /// The literal as written, delimiters and flags included. Splitting it is an
+    /// interpretation, and this tree holds only what the author typed.
+    pub text: String,
     pub span: Span,
 }
 
@@ -89,7 +158,9 @@ pub struct AstDecl {
 
 #[derive(Clone, Debug)]
 pub struct Variant {
-    pub name: String,
+    /// Absent for a product, whose single variant takes the type's own name — which
+    /// the declaration around it supplies, so this tree does not have to.
+    pub name: Option<String>,
     /// Empty for an enumeration variant like `Add`.
     pub fields: Vec<Field>,
     pub span: Span,
@@ -136,7 +207,7 @@ pub enum ExprKind {
     /// builtin is decided by the name, which the parser cannot know.
     Apply { name: String, args: Vec<Arg> },
     /// `a.value`
-    Field { base: Box<Expr>, name: String },
+    Attr { base: Box<Expr>, name: String },
     /// `a.[key]` — pull one field out of every element of a list.
     Project { base: Box<Expr>, field: String },
     /// `[a, b]`
@@ -171,9 +242,9 @@ pub struct Meta {
 
 #[derive(Clone, Debug)]
 pub enum MetaValue {
-    Name(String),
-    /// String literal with quotes stripped and escapes resolved.
-    String(String),
+    MetaName(String),
+    /// The literal as written, quotes included — stripping them is an interpretation.
+    MetaStr(String),
 }
 
 #[derive(Clone, Debug)]
@@ -228,7 +299,7 @@ pub struct NamedItem {
 #[derive(Clone, Debug)]
 pub enum Item {
     /// `atom?`
-    Opt(Atom),
+    Optional(Atom),
     /// `[ alts ]`
     OptGroup(Vec<Alt>),
     /// `atom*`
@@ -258,7 +329,44 @@ pub enum AtomKind {
     Group(Vec<Alt>),
     /// A rule or token reference.
     Name(String),
-    /// A literal. `'if'` is a hard keyword, `"type"` a soft keyword — the quote style
-    /// carries the distinction, exactly as in `python.gram`.
-    Literal { value: String, soft: bool },
+    /// A literal, quotes included. `'if'` is a hard keyword and `"type"` a soft one,
+    /// exactly as in `python.gram` — but reading the quote style is an interpretation,
+    /// so it happens when desugaring rather than here.
+    Literal { text: String },
+}
+
+/// Strip quotes from a literal and resolve backslash escapes.
+pub fn unquote(raw: &str) -> String {
+    let body = if raw.len() >= 6 && (raw.starts_with("'''") || raw.starts_with("\"\"\"")) {
+        &raw[3..raw.len() - 3]
+    } else if raw.len() >= 2 {
+        &raw[1..raw.len() - 1]
+    } else {
+        raw
+    };
+
+    let mut out = String::with_capacity(body.len());
+    let mut chars = body.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('0') => out.push('\0'),
+            Some('\\') => out.push('\\'),
+            Some('\'') => out.push('\''),
+            Some('"') => out.push('"'),
+            Some('\n') => {}
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
 }

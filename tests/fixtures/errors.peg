@@ -1,0 +1,42 @@
+# Error-recovery rules and the two-pass driver (`PLAN.md` §6.2).
+#
+# A tiny language — a name, or a parenthesised name — whose point is the `(error)` rules
+# beside it. Each exists only to say something better than "syntax error", and none of
+# them may run during a parse that could still succeed.
+
+lexer {
+    tokens {
+        NAME   = /[a-z]+/
+        NUMBER = /[0-9]+/
+        skip   = /[ \t\r\n]+/
+    }
+}
+
+ast {
+    item = Named(string name)
+         | Wrapped(item inner)
+}
+
+# `shadowing` is deliberately the *first* alternative and matches the same input the last
+# one does. Ungated it would win and reject every valid name, which is what makes this
+# grammar a test of the gate rather than of the message.
+start[item]:
+    | shadowing
+    | '(' a=inner ')' { Wrapped(inner: a) }
+    | unclosed
+    | numeric
+    | a=NAME { Named(name: a.text) }
+
+# Not `start` again: re-entering it would let `shadowing` fire on the name inside the
+# parentheses during the second pass, and mask `unclosed`.
+inner[item]: a=NAME { Named(name: a.text) }
+
+shadowing[item] (error):
+    | a=NAME { error("a name is not a name") }
+
+# Quoting the offending text is why `++` joins strings.
+numeric[item] (error):
+    | a=NUMBER { error("expected a name, found the number `" ++ a.text ++ "`") }
+
+unclosed[item] (error):
+    | '(' a=NAME { error("`(` is never closed") }

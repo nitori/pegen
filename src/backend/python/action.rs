@@ -39,6 +39,10 @@ impl Actions for Python<'_> {
         format!("{left} + {right}")
     }
 
+    fn str_concat(&self, left: &str, right: &str) -> String {
+        format!("({left} + {right})")
+    }
+
     fn cons(&self, head: &str, tail: &str) -> String {
         format!("[{head}] + {tail}")
     }
@@ -53,6 +57,18 @@ impl Actions for Python<'_> {
 
     fn flatten(&self, code: &str) -> String {
         format!("[_x for _xs in {code} for _x in _xs]")
+    }
+
+    fn raw(&self, span_var: &str) -> String {
+        format!("self.s.raw({span_var})")
+    }
+
+    fn absent(&self) -> String {
+        "None".to_string()
+    }
+
+    fn raise_error(&self, msg: &str, span_var: &str) -> String {
+        format!("self.s.raise_({msg}, {span_var}.start)")
     }
 
     fn int_lit(&self, digits: &str) -> String {

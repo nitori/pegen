@@ -292,13 +292,6 @@ impl Lexer {
                         "unterminated regex literal",
                     ));
                 }
-                // `\/` inside `/…/` means a literal delimiter. The regex engine would
-                // reject the escape, so drop the backslash here.
-                Some('\\') if self.peek_at(1) == Some(delim) => {
-                    self.bump();
-                    self.bump();
-                    text.push(delim);
-                }
                 Some('\\') => {
                     text.push('\\');
                     self.bump();

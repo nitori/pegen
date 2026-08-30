@@ -110,11 +110,20 @@ pub struct Layout {
 /// indices without appearing in the pattern table.
 pub const LAYOUT_TOKENS: &[&str] = &["NEWLINE", "INDENT", "DEDENT"];
 
+/// Rule flags the front end recognises. `error` marks a rule that exists only to
+/// diagnose bad input; it is a flag rather than a name convention so a grammar cannot
+/// opt into it by accident.
+pub const KNOWN_FLAGS: &[&str] = &["memo", "error"];
+
 #[derive(Clone, Debug)]
 pub struct TokenDef {
     pub name: String,
     /// Alternative patterns, already combined-ready; each carries its own flags.
     pub patterns: Vec<Pattern>,
+    /// Texts the preceding token must have had for these patterns to be tried. Empty
+    /// means unguarded. This is what lets `/` be a regex in one position and an operator
+    /// in another without a lexer mode.
+    pub after: Vec<String>,
     pub span: Span,
 }
 
